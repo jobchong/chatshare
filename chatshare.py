@@ -353,7 +353,36 @@ class AntigravityReader:
         return s
 
 
-READERS = {r.source: r for r in (CodexReader(), ClaudeCodeReader(), AntigravityReader())}
+class ChatroomReader:
+    """Group chats from chatroom.py (~/.chatshare/rooms/*.json). Each turn's answer
+    holds every agent's replies, labelled by name."""
+    source = "chatroom"
+    NAMES = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini"}
+
+    def files(self):
+        return _recent(glob.glob(str(CHATSHARE_HOME / "rooms" / "*.json")))
+
+    def read(self, path: Path, mtime: float) -> Session:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        s = Session(self.source, data.get("id", path.stem), path, mtime,
+                    title=data.get("name", ""), cwd=data.get("cwd", ""))
+        turn = None
+        seen = set()
+        for m in data.get("messages", []):
+            if m.get("kind") != "message":
+                continue
+            if m["author"] == "you":
+                turn = Turn(m["text"])
+                s.turns.append(turn)
+            elif turn:
+                name = self.NAMES.get(m["author"], m["author"])
+                seen.add(name)
+                turn.assistant.append(f"**{name}:** {m['text']}")
+        s.model = ", ".join(sorted(seen))
+        return s
+
+
+READERS = {r.source: r for r in (CodexReader(), ClaudeCodeReader(), AntigravityReader(), ChatroomReader())}
 
 
 def iter_sessions(source: str | None = None, query: str | None = None, limit: int = 20):
@@ -620,6 +649,10 @@ def render_prompt(packet: Packet, mode: str | None = None, tools: bool = False) 
         )
     label = _label(packet, mode)
     speaker = label if mode == "named" else "Other model"
+    if packet.meta.get("source") == "chatroom":  # several models replied, each already labelled
+        label = f"a group of AI models ({packet.meta['model']})" if mode == "named" and packet.meta.get("model") \
+            else "a group of other AI models"
+        speaker = "Them"
     parts = []
     if dropped:
         parts.append(f"_(the earliest {dropped} turn(s) were omitted for length)_")
@@ -721,7 +754,7 @@ def cmd_list(a):
         return
     for i, s in enumerate(sessions, 1):
         print(f"{i:>2}. {s.source:<11} {ago(s.mtime):>8}  {one_line(s.title, 60):<60}  "
-              f"{len(s.turns)}t  {s.ref[:len(s.source) + 9]}")
+              f"{len(s.turns)}t  {s.source}:{s.id if len(s.id) <= 20 else s.id[:8]}")
 
 
 def pick_session(a) -> Session:

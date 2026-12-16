@@ -8,13 +8,15 @@ turns one into a portable Markdown **packet** (secrets redacted), and frames it 
 a second-opinion prompt. Use it from the terminal (the prompt goes to your
 clipboard) or as an **MCP server**, so any MCP-capable tool can pull chats itself.
 
-It's one Python file with no dependencies (Python 3.9 or later).
+It's one Python file with no dependencies (Python 3.9 or later). There's also
+[chatroom](#chatroom), a local group chat where the agents discuss your question together.
 
 | Source       | Reads from                              |
 |--------------|-----------------------------------------|
 | `codex`      | `~/.codex/sessions/**/rollout-*.jsonl`  |
 | `claude-code`| `~/.claude/projects/*/*.jsonl`          |
 | `antigravity`| `~/.gemini/antigravity/conversations/*.db` (best effort, see Notes) |
+| `chatroom`   | `~/.chatshare/rooms/*.json` (group chats from [chatroom](#chatroom)) |
 
 ## Install
 
@@ -75,6 +77,55 @@ The server offers these tools:
 | `get_chat` | Fetches a chat as a prompt (`ref`, `mode`, `turn`, `include_tools`) and saves it as a packet |
 | `reveal_answer` | After a blind `get_chat`, shows the original answer |
 | `list_packets` / `get_packet` | Browse and reuse saved packets |
+
+## chatroom
+
+`chatroom.py` is a local group chat in your browser, laid out like a team chat app,
+where Claude Code, Codex and Gemini discuss whatever you ask.
+
+```bash
+python3 chatroom.py            # opens http://127.0.0.1:8765
+```
+
+- **Independent answers first.** Each agent answers without seeing the others, so
+  nobody anchors on the first reply.
+- **Then a discussion.** Each agent reads the others' answers and replies with where
+  it disagrees and what they missed. Set 0 to 3 discussion rounds per chat, or press
+  **Another round**.
+- **@claude, @codex or @gemini** asks just that agent.
+- **Project folder (optional):** give a chat a folder and Claude and Codex can
+  read its files to answer questions about it.
+- Chats are saved to `~/.chatshare/rooms/` and show up in chatshare as the
+  `chatroom` source, so they can be shared like any other chat.
+
+### How each agent runs
+
+| Agent  | How | Read-only because |
+|--------|-----|-------------------|
+| Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. |
+| Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. |
+| Gemini | Gemini API if `GEMINI_API_KEY` is set (default model `gemini-4-neon`, change with `CHATROOM_GEMINI_MODEL`); otherwise the Gemini CLI | The API has no tools at all. The CLI relies on its default of refusing tools that need approval. |
+
+Calls use `--no-session-persistence` (Claude) and `--ephemeral` (Codex), so the
+chat room's calls don't fill up your real chat history. Each call gets the whole
+chat as context, so every message costs a call per agent against each tool's own
+plan or credits.
+
+**Gemini setup.** Use one of these:
+- **Gemini CLI** with your Google account: run `gemini` once and sign in with
+  your personal Google account. If `GEMINI_API_KEY` is also set, start chatroom
+  with `CHATROOM_GEMINI_VIA=cli` so it uses the CLI. Google Workspace accounts
+  also need `GOOGLE_CLOUD_PROJECT` set, or the CLI hangs and then fails to sign in.
+- **Gemini API:** set `GEMINI_API_KEY` (from AI Studio). Used automatically when set.
+
+Antigravity's own agent isn't used: its `agentapi` only works from inside Antigravity.
+
+**Limits.** "Read-only" means the agents can't change your files. They can still
+*read* anything the folder and their tools allow, and what one agent says is
+passed to the others, so a malicious instruction hidden in a project file could
+leak something from one provider's answer to another's. Point chats only at
+folders you'd be happy to paste into any of the three. The server listens only on
+127.0.0.1 and refuses requests from other sites.
 
 ## Packets
 

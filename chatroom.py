@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+"""chatroom: a local group chat where Claude Code, Codex and Gemini discuss your question.
+
+You post a question; each agent answers on its own first (so nobody anchors on
+anyone else), then they read each other's answers and argue it out. Runs at
+http://127.0.0.1:8765 using the agents' own command-line tools, read-only.
+
+Single file, standard library only. Rooms are saved to ~/.chatshare/rooms/.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VERSION = "0.1.0"
+HOME = Path.home()
+CHATSHARE_HOME = Path(os.environ.get("CHATSHARE_HOME", HOME / ".chatshare")).expanduser()
+ROOMS_DIR = CHATSHARE_HOME / "rooms"
+WORK_DIR = ROOMS_DIR / "workdir"      # default, empty folder agents run in
+AGENT_TIMEOUT = 300                   # seconds per reply
+MAX_TRANSCRIPT_CHARS = 60_000         # older messages are dropped from the prompt first
+
+
+# --------------------------------------------------------------------------- agents
+
+def _which_working(candidates, version_args=("--version",)):
+    """First executable in candidates that runs `--version` successfully."""
+    for c in candidates:
+        path = shutil.which(c) if os.sep not in c else (c if os.path.exists(c) else None)
+        if not path:
+            continue
+        try:
+            subprocess.run([path, *version_args], capture_output=True, timeout=20, check=True)
+            return path
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+class Agent:
+    key = name = ""
+    color = "#888"
+
+    def __init__(self):
+        self.path = None
+        self.problem = ""
+
+    def detect(self):
+        raise NotImplementedError
+
+    can_read_files = True
+
+    @property
+    def available(self) -> bool:
+        return bool(self.path) and not self.problem
+
+    def call(self, prompt: str) -> str | None:
+        """Agents that answer without a subprocess override this; None means run the command."""
+        return None
+
+    def command(self, prompt: str, cwd: Path, out_file: Path) -> list[str]:
+        raise NotImplementedError
+
+    def parse(self, stdout: str, out_file: Path) -> str:
+        raise NotImplementedError
+
+    def info(self) -> dict:
+        return {"key": self.key, "name": self.name, "color": self.color,
+                "available": self.available, "problem": self.problem}
+
+
+class ClaudeAgent(Agent):
+    key, name, color = "claude", "Claude", "#d97757"
+
+    def detect(self):
+        self.path = _which_working(["claude", str(HOME / ".local/bin/claude")])
+        self.problem = "" if self.path else "Claude Code's `claude` command wasn't found."
+
+    def command(self, prompt, cwd, out_file):
+        return [self.path, "-p", prompt, "--output-format", "json",
+                "--tools", "Read,Grep,Glob",          # read-only file access, no shell or edits
+                "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch",  # second layer if --tools changes
+                "--no-session-persistence",           # don't add these calls to your chat history
+                "--strict-mcp-config",                # skip MCP servers: faster, fewer side effects
+                "--settings", json.dumps({"disableAllHooks": True})]
+
+    def parse(self, stdout, out_file):
+        data = json.loads(stdout)
+        if data.get("is_error"):
+            raise AgentError(data.get("result") or "Claude reported an error.")
+        return (data.get("result") or "").strip()
+
+
+class CodexAgent(Agent):
+    key, name, color = "codex", "Codex", "#10a37f"
+
+    def detect(self):
+        self.path = _which_working([
+            "codex",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+            "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
+        ])
+        self.problem = "" if self.path else "No working `codex` command (checked PATH and the ChatGPT app)."
+
+    def command(self, prompt, cwd, out_file):
+        return [self.path, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
+                "-C", str(cwd), "-o", str(out_file), prompt]
+
+    def parse(self, stdout, out_file):
+        try:
+            return out_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            raise AgentError("Codex finished without writing a reply.")
+
+
+class GeminiAgent(Agent):
+    """Gemini through the API when GEMINI_API_KEY is set, else through the Gemini CLI.
+
+    The CLI follows its own saved sign-in, which for Google Workspace accounts also needs
+    GOOGLE_CLOUD_PROJECT; without it the CLI hangs for minutes and then fails.
+    """
+    key, name, color = "gemini", "Gemini", "#4f7cf7"
+    API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+
+    def __init__(self):
+        super().__init__()
+        self.api_key = ""
+        self.model = os.environ.get("CHATROOM_GEMINI_MODEL", "gemini-4-neon")
+
+    @property
+    def can_read_files(self) -> bool:
+        return not self.api_key
+
+    def detect(self):
+        via = os.environ.get("CHATROOM_GEMINI_VIA", "").lower()   # "api", "cli", or "" for automatic
+        key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+        self.api_key = key if via != "cli" else ""
+        if self.api_key:
+            self.path, self.problem = "api", ""
+            return
+        if via == "api":
+            self.path, self.problem = None, "CHATROOM_GEMINI_VIA=api, but GEMINI_API_KEY isn't set."
+            return
+        # The CLI uses whatever account it's signed in with (run `gemini` once to sign in).
+        self.path = _which_working(["gemini"])
+        self.problem = "" if self.path else "Needs setup: install the Gemini CLI or set GEMINI_API_KEY (see README)."
+
+    def call(self, prompt: str) -> str | None:
+        """Answer through the API, or return None to run the CLI instead."""
+        if not self.api_key:
+            return None
+        import urllib.error
+        import urllib.request
+        body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}).encode()
+        req = urllib.request.Request(self.API_URL.format(model=self.model), data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=AGENT_TIMEOUT) as resp:
+                data = json.load(resp)
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.load(e).get("error", {}).get("message", "")
+            except ValueError:
+                detail = ""
+            raise AgentError(f"Gemini API error {e.code}: {detail or e.reason}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise AgentError(f"Couldn't reach the Gemini API: {getattr(e, 'reason', e)}")
+        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if not text:
+            reason = (data.get("candidates") or [{}])[0].get("finishReason") or \
+                (data.get("promptFeedback") or {}).get("blockReason") or "no text"
+            raise AgentError(f"Gemini returned no answer ({reason}).")
+        return text
+
+    def info(self):
+        d = super().info()
+        d["via"] = f"API, {self.model}" if self.api_key else "Gemini CLI"
+        return d
+
+    def command(self, prompt, cwd, out_file):
+        return [self.path, prompt, "-o", "json"]   # default approval mode: tools needing approval are refused
+
+    def parse(self, stdout, out_file):
+        start = stdout.find("{")
+        data = json.loads(stdout[start:]) if start >= 0 else {}
+        if data.get("error"):
+            raise AgentError(str(data["error"].get("message", data["error"])))
+        return (data.get("response") or "").strip()
+
+
+AGENTS: dict[str, Agent] = {a.key: a for a in (ClaudeAgent(), CodexAgent(), GeminiAgent())}
+
+
+class AgentError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- prompts
+
+def _now() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def transcript(messages: list[dict], me: str, hide_after: int | None = None) -> str:
+    """Chat history as plain text. Agent messages after index hide_after are left out (blind round)."""
+    lines = []
+    for i, m in enumerate(messages):
+        if m.get("kind") != "message":
+            continue
+        author = m["author"]
+        if hide_after is not None and i > hide_after and author != "you":
+            continue
+        if author == "you":
+            label = "User"
+        else:
+            label = AGENTS[author].name if author in AGENTS else author
+            if author == me:
+                label += " (you)"
+        lines.append(f"{label}: {m['text']}")
+    text = "\n\n".join(lines)
+    if len(text) > MAX_TRANSCRIPT_CHARS:
+        text = "[earlier messages omitted]\n\n" + text[-MAX_TRANSCRIPT_CHARS:]
+    return text
+
+
+def build_prompt(agent: Agent, messages: list[dict], mode: str, others: list[str], hide_after=None) -> str:
+    others_names = ", ".join(AGENTS[o].name for o in others) or "no one else"
+    intro = (
+        f"You are {agent.name}, in a group chat with the user and other AI agents ({others_names}). "
+        "The user asks questions to get several independent opinions and to see where you disagree.\n"
+        + ("You can read files in the current folder if the question is about them, but you can't change "
+           "anything.\n" if agent.can_read_files else "")
+    )
+    if mode == "blind":
+        task = ("The user just asked something. Answer it yourself. The others are answering at the same "
+                "time and you won't see their answers until later, so commit to your own view.")
+    elif mode == "discuss":
+        task = ("Everyone has answered. Read the others' latest replies and respond to them: say where you "
+                "disagree and why, point out anything they got wrong or missed, and change your mind if "
+                "they convinced you. Don't repeat points that everyone already agrees on. If you fully "
+                "agree, say so in a sentence or two.")
+    else:  # direct
+        task = "The user addressed you directly. Reply to their latest message."
+    return (
+        f"{intro}\n{task}\n\n"
+        "Write only your chat message: Markdown, conversational, and concise (under about 250 words "
+        "unless the user asks for detail). Don't start with your name.\n\n"
+        f"<chat>\n{transcript(messages, agent.key, hide_after)}\n</chat>"
+    )
+
+
+# --------------------------------------------------------------------------- rooms
+
+MENTION_RE = re.compile(r"@(claude|codex|gemini)\b", re.I)
+
+
+class Room:
+    def __init__(self, data: dict):
+        self.data = data
+        self.lock = threading.RLock()
+        self.status: dict[str, float] = {}     # agent key -> start time, while it's replying
+        self.job: threading.Thread | None = None
+        self.cancel = threading.Event()
+        self.procs: list[subprocess.Popen] = []
+
+    # -- persistence
+    @property
+    def id(self) -> str:
+        return self.data["id"]
+
+    @property
+    def path(self) -> Path:
+        return ROOMS_DIR / f"{self.id}.json"
+
+    def save(self):
+        with self.lock:
+            ROOMS_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self.data, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.path)
+
+    @classmethod
+    def create(cls, name: str, cwd: str = "", rounds: int = 1) -> "Room":
+        rid = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
+        room = cls({"id": rid, "name": name or "new chat", "cwd": cwd, "rounds": rounds,
+                    "created": _now(), "updated": _now(), "messages": []})
+        room.save()
+        return room
+
+    # -- messages
+    def add(self, author: str, text: str, kind: str = "message", **extra) -> dict:
+        with self.lock:
+            msgs = self.data["messages"]
+            msg = {"id": (msgs[-1]["id"] + 1) if msgs else 1, "author": author, "text": text,
+                   "kind": kind, "ts": _now(), **extra}
+            msgs.append(msg)
+            self.data["updated"] = msg["ts"]
+            if author == "you" and self.data["name"] == "new chat":
+                self.data["name"] = " ".join(text.split())[:40]
+            self.save()
+            return msg
+
+    def snapshot(self, since: int = 0) -> dict:
+        with self.lock:
+            now = time.time()
+            return {
+                "id": self.id, "name": self.data["name"], "cwd": self.data.get("cwd", ""),
+                "rounds": self.data.get("rounds", 1),
+                "messages": [m for m in self.data["messages"] if m["id"] > since],
+                "thinking": {k: round(now - t) for k, t in self.status.items()},
+                "busy": bool(self.job and self.job.is_alive()),
+            }
+
+    def summary(self) -> dict:
+        with self.lock:
+            return {"id": self.id, "name": self.data["name"], "updated": self.data["updated"],
+                    "busy": bool(self.job and self.job.is_alive())}
+
+    # -- running agents
+    def workdir(self) -> Path:
+        cwd = self.data.get("cwd") or ""
+        if cwd:
+            p = Path(cwd).expanduser()
+            if p.is_dir():
+                return p
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        return WORK_DIR
+
+    def run_agent(self, agent: Agent, prompt: str) -> str:
+        reply = agent.call(prompt)
+        if reply is not None:
+            if self.cancel.is_set():
+                raise AgentError("Stopped.")
+            return reply
+        with tempfile.TemporaryDirectory(prefix="chatroom-") as tmp:
+            out_file = Path(tmp) / "reply.txt"
+            proc = subprocess.Popen(agent.command(prompt, self.workdir(), out_file), cwd=self.workdir(),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, start_new_session=True)
+            with self.lock:
+                self.procs.append(proc)
+            try:
+                stdout, stderr = proc.communicate(timeout=AGENT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                _kill(proc)
+                raise AgentError(f"No reply after {AGENT_TIMEOUT // 60} minutes; gave up.")
+            finally:
+                with self.lock:
+                    if proc in self.procs:
+                        self.procs.remove(proc)
+            if self.cancel.is_set():
+                raise AgentError("Stopped.")
+            try:
+                reply = agent.parse(stdout, out_file)
+            except (ValueError, KeyError) as e:
+                reply = ""
+                if proc.returncode == 0:
+                    raise AgentError(f"Couldn't read the reply ({e}).")
+            if proc.returncode != 0 and not reply:
+                lines = [l.strip() for l in (stderr or stdout or "").splitlines() if l.strip()]
+                # Prefer a line that names the error over the end of a stack trace.
+                named = [l for l in lines if re.search(r"error", l, re.I) and not l.startswith("at ")]
+                detail = (named[0] if named else " ".join(lines[-3:]))[:400]
+                raise AgentError(f"Exited with code {proc.returncode}. {detail}")
+            if not reply:
+                raise AgentError("Replied with nothing.")
+            return reply
+
+    def run_round(self, keys: list[str], mode: str, hide_after=None, label: str = ""):
+        if self.cancel.is_set():
+            return
+        if label:
+            self.add("system", label, kind="divider")
+        with self.lock:
+            msgs = list(self.data["messages"])
+        threads = []
+        for key in keys:
+            agent = AGENTS[key]
+            prompt = build_prompt(agent, msgs, mode, [k for k in keys if k != key], hide_after)
+
+            def work(agent=agent, prompt=prompt):
+                with self.lock:
+                    self.status[agent.key] = time.time()
+                try:
+                    reply = self.run_agent(agent, prompt)
+                    if not self.cancel.is_set():
+                        self.add(agent.key, reply)
+                except AgentError as e:
+                    if not self.cancel.is_set():
+                        self.add(agent.key, str(e), kind="error")
+                except Exception as e:  # keep the room alive whatever an agent does
+                    self.add(agent.key, f"{type(e).__name__}: {e}", kind="error")
+                finally:
+                    with self.lock:
+                        self.status.pop(agent.key, None)
+
+            t = threading.Thread(target=work, daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+
+    def start(self, target):
+        with self.lock:
+            if self.job and self.job.is_alive():
+                raise RoomBusy()
+            self.cancel.clear()
+            self.job = threading.Thread(target=target, daemon=True)
+            self.job.start()
+
+    def post(self, text: str):
+        with self.lock:
+            if self.job and self.job.is_alive():
+                raise RoomBusy()
+        msg = self.add("you", text)
+        with self.lock:
+            index = len(self.data["messages"]) - 1   # the user's message; the blind round hides replies after it
+        live = [k for k, a in AGENTS.items() if a.available]
+        mentioned = [k for k in dict.fromkeys(m.lower() for m in MENTION_RE.findall(text)) if k in live]
+        if not live:
+            self.add("system", "No agents are available. See the status at the top.", kind="error")
+            return
+
+        def flow():
+            if mentioned:
+                self.run_round(mentioned, "direct")
+                return
+            if len(live) == 1:
+                self.run_round(live, "direct")
+                return
+            self.run_round(live, "blind", hide_after=index, label="Independent answers")
+            for n in range(int(self.data.get("rounds", 1))):
+                self.run_round(live, "discuss", label="Discussion" if n == 0 else f"Discussion, round {n + 1}")
+
+        self.start(flow)
+        return msg
+
+    def another_round(self):
+        live = [k for k, a in AGENTS.items() if a.available]
+        if len(live) < 2:
+            raise RoomBusy("Another round needs at least two available agents.")
+        self.start(lambda: self.run_round(live, "discuss", label="Another round"))
+
+    def stop(self):
+        self.cancel.set()
+        with self.lock:
+            procs = list(self.procs)
+        for p in procs:
+            _kill(p)
+
+
+class RoomBusy(Exception):
+    def __init__(self, msg="The agents are still replying. Wait, or press Stop."):
+        super().__init__(msg)
+
+
+def _kill(proc: subprocess.Popen):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+class Rooms:
+    def __init__(self):
+        self.rooms: dict[str, Room] = {}
+        self.lock = threading.Lock()
+        if ROOMS_DIR.exists():
+            for p in ROOMS_DIR.glob("*.json"):
+                try:
+                    room = Room(json.loads(p.read_text(encoding="utf-8")))
+                    self.rooms[room.id] = room
+                except (ValueError, KeyError, OSError):
+                    continue
+
+    def list(self):
+        return sorted((r.summary() for r in self.rooms.values()), key=lambda r: r["updated"], reverse=True)
+
+    def get(self, rid: str) -> Room:
+        room = self.rooms.get(rid)
+        if not room:
+            raise KeyError(rid)
+        return room
+
+    def create(self, name, cwd, rounds):
+        room = Room.create(name, cwd, rounds)
+        with self.lock:
+            self.rooms[room.id] = room
+        return room
+
+
+# --------------------------------------------------------------------------- HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    rooms: Rooms
+    port: int
+    server_version = f"chatroom/{VERSION}"
+
+    def log_message(self, fmt, *args):  # quiet
+        pass
+
+    # Only answer requests addressed to this machine (blocks DNS rebinding) and, for changes,
+    # only from our own page (the custom header can't be sent cross-site without CORS approval).
+    def _allowed(self, write: bool) -> bool:
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        if write and self.headers.get("X-Chatroom") != "1":
+            return False
+        return True
+
+    def _send(self, status, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1_000_000:
+            raise ValueError("Request too large.")
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def do_GET(self):
+        if not self._allowed(False):
+            return self._send(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+        path, _, query = self.path.partition("?")
+        params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+        if path == "/":
+            return self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
+        if path == "/api/state":
+            return self._send(HTTPStatus.OK, {"agents": [a.info() for a in AGENTS.values()],
+                                              "rooms": self.rooms.list()})
+        m = re.fullmatch(r"/api/rooms/([\w\-]+)", path)
+        if m:
+            try:
+                room = self.rooms.get(m.group(1))
+            except KeyError:
+                return self._send(HTTPStatus.NOT_FOUND, {"error": "No such chat."})
+            since = int(params.get("since", "0") or 0)
+            return self._send(HTTPStatus.OK, room.snapshot(since))
+        self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._allowed(True):
+            return self._send(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
+        try:
+            body = self._body()
+            if self.path == "/api/rooms":
+                cwd = (body.get("cwd") or "").strip()
+                if cwd and not Path(cwd).expanduser().is_dir():
+                    return self._send(HTTPStatus.BAD_REQUEST, {"error": f"Not a folder: {cwd}"})
+                room = self.rooms.create((body.get("name") or "").strip(), cwd, int(body.get("rounds", 1)))
+                return self._send(HTTPStatus.OK, room.summary())
+            m = re.fullmatch(r"/api/rooms/([\w\-]+)/(messages|again|stop|settings)", self.path)
+            if not m:
+                return self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            room = self.rooms.get(m.group(1))
+            action = m.group(2)
+            if action == "messages":
+                text = (body.get("text") or "").strip()
+                if not text:
+                    return self._send(HTTPStatus.BAD_REQUEST, {"error": "Empty message."})
+                room.post(text)
+            elif action == "again":
+                room.another_round()
+            elif action == "stop":
+                room.stop()
+            elif action == "settings":
+                with room.lock:
+                    if "rounds" in body:
+                        room.data["rounds"] = max(0, min(3, int(body["rounds"])))
+                    if "name" in body and body["name"].strip():
+                        room.data["name"] = body["name"].strip()[:80]
+                    room.save()
+            return self._send(HTTPStatus.OK, {"ok": True})
+        except KeyError:
+            return self._send(HTTPStatus.NOT_FOUND, {"error": "No such chat."})
+        except RoomBusy as e:
+            return self._send(HTTPStatus.CONFLICT, {"error": str(e)})
+        except (ValueError, TypeError) as e:
+            return self._send(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="chatroom", description="Local group chat with Claude Code, Codex and Gemini.")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    ap.add_argument("--version", action="version", version=VERSION)
+    a = ap.parse_args(argv)
+
+    print("Checking agents…", flush=True)
+    for agent in AGENTS.values():
+        agent.detect()
+        print(f"  {agent.name:<7} {'ready' if agent.available else agent.problem}", flush=True)
+
+    Handler.rooms = Rooms()
+    Handler.port = a.port
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    except OSError as e:
+        print(f"chatroom: can't listen on port {a.port}: {e}", file=sys.stderr)
+        return 1
+    url = f"http://127.0.0.1:{a.port}/"
+    print(f"chatroom running at {url}  (Ctrl+C to stop)", flush=True)
+    if not a.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for room in Handler.rooms.rooms.values():
+            room.stop()
+    return 0
+
+
+# --------------------------------------------------------------------------- page
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>chatroom</title>
+<style>
+  :root {
+    --side-bg: #1f2430; --side-fg: #c9ced8; --side-muted: #8a91a0; --side-active: #3a4256;
+    --bg: #ffffff; --fg: #1d1f24; --muted: #6b7180; --line: #e6e8ec; --hover: #f6f7f9;
+    --accent: #4b5cc4; --error: #b3261e; --code-bg: #f3f4f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #17191e; --fg: #e4e6eb; --muted: #9aa0ad; --line: #2a2d35; --hover: #1d2026;
+            --code-bg: #22252c; --side-bg: #111318; --side-active: #2a3040; --error: #f28b82; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+         color: var(--fg); background: var(--bg); display: flex; }
+  button { font: inherit; cursor: pointer; }
+
+  /* sidebar */
+  #side { width: 250px; flex: none; background: var(--side-bg); color: var(--side-fg);
+          display: flex; flex-direction: column; }
+  #side h1 { font-size: 17px; margin: 0; padding: 16px 16px 12px; color: #fff; }
+  #side .section { padding: 8px 16px 4px; font-size: 12px; text-transform: uppercase;
+                   letter-spacing: .04em; color: var(--side-muted); display: flex; justify-content: space-between; }
+  #side .section button { background: none; border: 0; color: var(--side-muted); font-size: 18px;
+                          line-height: 1; padding: 0 2px; }
+  #side .section button:hover { color: #fff; }
+  #rooms { overflow-y: auto; flex: 1; padding-bottom: 8px; }
+  .room { display: block; width: 100%; text-align: left; background: none; border: 0; color: var(--side-fg);
+          padding: 5px 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .room:hover { background: rgba(255,255,255,.06); }
+  .room.active { background: var(--side-active); color: #fff; }
+  .room .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #e8b339;
+               margin-left: 6px; vertical-align: middle; }
+  #agents { padding: 10px 16px 14px; border-top: 1px solid rgba(255,255,255,.08); font-size: 13px; }
+  .agent-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+  .agent-row .pip { width: 8px; height: 8px; border-radius: 50%; }
+  .agent-row.off { color: var(--side-muted); }
+  .agent-row .why { font-size: 12px; color: var(--side-muted); }
+
+  /* main */
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #head { padding: 12px 20px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 12px; }
+  #head h2 { font-size: 17px; margin: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #head .meta { color: var(--muted); font-size: 13px; }
+  #head select { font: inherit; font-size: 13px; padding: 2px 4px; border-radius: 6px;
+                 border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  #log { flex: 1; overflow-y: auto; padding: 12px 0 8px; }
+  .empty { color: var(--muted); text-align: center; margin-top: 18vh; padding: 0 24px; }
+  .empty h3 { color: var(--fg); margin-bottom: 4px; }
+  .msg { display: flex; gap: 12px; padding: 6px 20px; }
+  .msg:hover { background: var(--hover); }
+  .avatar { width: 36px; height: 36px; border-radius: 8px; flex: none; color: #fff; font-weight: 700;
+            display: flex; align-items: center; justify-content: center; font-size: 15px; }
+  .msg .who { font-weight: 700; }
+  .msg .when { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .msg .body { overflow-wrap: anywhere; }
+  .msg .body > :first-child { margin-top: 2px; }
+  .msg .body > :last-child { margin-bottom: 0; }
+  .msg .body p { margin: 4px 0; }
+  .msg .body pre { background: var(--code-bg); padding: 10px 12px; border-radius: 8px; overflow-x: auto;
+                   font-size: 13px; line-height: 1.45; }
+  .msg .body code { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .msg .body :not(pre) > code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+  .msg .body table { border-collapse: collapse; margin: 6px 0; font-size: 14px; }
+  .msg .body th, .msg .body td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+  .msg .body blockquote { margin: 4px 0; padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
+  .msg .body h1, .msg .body h2, .msg .body h3, .msg .body h4 { font-size: 15px; margin: 8px 0 2px; }
+  .msg .body ul, .msg .body ol { margin: 4px 0; padding-left: 22px; }
+  .msg.error .body { color: var(--error); }
+  .divider { display: flex; align-items: center; gap: 12px; margin: 14px 20px 6px; color: var(--muted);
+             font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+  #typing { min-height: 22px; padding: 0 20px; color: var(--muted); font-size: 13px; }
+
+  /* composer */
+  #composer { padding: 0 20px 16px; }
+  #box { border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+  #box:focus-within { border-color: var(--accent); }
+  #text { width: 100%; border: 0; outline: 0; resize: none; font: inherit; padding: 10px 12px 4px;
+          background: transparent; color: var(--fg); max-height: 40vh; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 4px 8px 8px 12px; }
+  #bar .hint { flex: 1; color: var(--muted); font-size: 12px; }
+  .btn { border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 7px;
+         padding: 4px 12px; font-size: 13px; }
+  .btn:hover { background: var(--hover); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:disabled { opacity: .45; cursor: default; }
+
+  /* dialog */
+  dialog { border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(440px, 92vw);
+           background: var(--bg); color: var(--fg); }
+  dialog::backdrop { background: rgba(0,0,0,.35); }
+  dialog h3 { margin: 0 0 12px; }
+  dialog label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  dialog input, dialog select { width: 100%; font: inherit; padding: 6px 8px; border-radius: 7px;
+                                border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  #toast { position: fixed; bottom: 90px; left: 50%; transform: translateX(-50%); background: #333; color: #fff;
+           padding: 8px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s;
+           pointer-events: none; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<nav id="side">
+  <h1>chatroom</h1>
+  <div class="section"><span>Chats</span><button id="new" title="New chat">+</button></div>
+  <div id="rooms"></div>
+  <div id="agents"></div>
+</nav>
+<main id="main">
+  <header id="head">
+    <h2 id="title">chatroom</h2>
+    <span class="meta" id="folder"></span>
+    <label class="meta" for="rounds">Discussion rounds</label>
+    <select id="rounds"><option>0</option><option>1</option><option>2</option><option>3</option></select>
+  </header>
+  <section id="log"></section>
+  <div id="typing"></div>
+  <footer id="composer">
+    <div id="box">
+      <textarea id="text" rows="2" placeholder="Ask the agents something…"></textarea>
+      <div id="bar">
+        <span class="hint">Enter to send · Shift+Enter for a new line · @claude, @codex or @gemini to ask one</span>
+        <button class="btn" id="again" title="Have them reply to each other once more">Another round</button>
+        <button class="btn" id="stop">Stop</button>
+        <button class="btn primary" id="send">Send</button>
+      </div>
+    </div>
+  </footer>
+</main>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgform">
+    <h3>New chat</h3>
+    <label for="dname">Name (optional)</label>
+    <input id="dname" placeholder="Taken from your first message">
+    <label for="dcwd">Project folder (optional)</label>
+    <input id="dcwd" placeholder="e.g. ~/git/myproject, so agents can read its files">
+    <label for="drounds">Discussion rounds after the first answers</label>
+    <select id="drounds"><option>0</option><option selected>1</option><option>2</option><option>3</option></select>
+    <div class="row">
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="ok" id="dok">Create</button>
+    </div>
+  </form>
+</dialog>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+let agents = {}, current = null, lastId = 0, busy = false, pollTimer = null;
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json", "X-Chatroom": "1"},
+    body: JSON.stringify(body)};
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 3500);
+}
+const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+// Small Markdown renderer: escapes everything first, then adds a safe subset of formatting.
+function inline(s) {
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+  s = esc(s)
+    .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>")
+    .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1<em>$2</em>")
+    .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + esc(codes[+i]) + "</code>");
+}
+function md(src) {
+  const out = [], lines = src.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    let line = lines[i];
+    const fence = line.match(/^\s*```(\w*)/);
+    if (fence) {
+      const buf = []; i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
+      i++; out.push("<pre><code>" + esc(buf.join("\n")) + "</code></pre>"); continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const row = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => inline(c.trim()));
+      let h = "<table><tr>" + row(line).map(c => "<th>" + c + "</th>").join("") + "</tr>";
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]))
+        h += "<tr>" + row(lines[i++]).map(c => "<td>" + c + "</td>").join("") + "</tr>";
+      out.push(h + "</table>"); continue;
+    }
+    const hd = line.match(/^(#{1,6})\s+(.*)/);
+    if (hd) { out.push("<h4>" + inline(hd[2]) + "</h4>"); i++; continue; }
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+      const ordered = /^\s*\d/.test(line), tag = ordered ? "ol" : "ul", items = [];
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+        let item = lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, "");
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]))
+          item += " " + lines[i++].trim();
+        items.push("<li>" + inline(item) + "</li>");
+      }
+      out.push("<" + tag + ">" + items.join("") + "</" + tag + ">"); continue;
+    }
+    if (/^\s*>/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
+      out.push("<blockquote>" + inline(buf.join(" ")) + "</blockquote>"); continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*(```|[-*+]\s|\d+[.)]\s|>|#{1,6}\s|\|)/.test(lines[i]))
+      buf.push(inline(lines[i++]));
+    if (!buf.length) buf.push(inline(lines[i++]));
+    out.push("<p>" + buf.join("<br>") + "</p>");
+  }
+  return out.join("");
+}
+
+function who(key) {
+  if (key === "you") return {name: "You", color: "#5b6270", initial: "Y"};
+  if (key === "system") return {name: "chatroom", color: "#888", initial: "•"};
+  const a = agents[key] || {name: key, color: "#888"};
+  return {name: a.name, color: a.color, initial: a.name[0]};
+}
+function time(ts) { return new Date(ts).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}); }
+
+function renderMessage(m) {
+  const log = $("#log");
+  log.querySelector(".empty")?.remove();
+  if (m.kind === "divider") {
+    const d = document.createElement("div"); d.className = "divider"; d.textContent = m.text; log.append(d); return;
+  }
+  const w = who(m.author);
+  const el = document.createElement("div");
+  el.className = "msg" + (m.kind === "error" ? " error" : "");
+  el.innerHTML = `<div class="avatar" style="background:${w.color}">${esc(w.initial)}</div>
+    <div><div><span class="who">${esc(w.name)}</span><span class="when">${time(m.ts)}</span></div>
+    <div class="body">${m.kind === "error" ? "<p>⚠ " + esc(m.text) + "</p>" : md(m.text)}</div></div>`;
+  log.append(el);
+}
+
+function renderEmpty() {
+  const live = Object.values(agents).filter(a => a.available).map(a => a.name);
+  $("#log").innerHTML = `<div class="empty"><h3>Ask something you'd like several opinions on</h3>
+    <p>${live.length ? esc(live.join(", ")) + " each answer on their own first, then read each other's answers and discuss."
+                     : "No agents are available yet. See the list on the left."}</p></div>`;
+}
+
+async function loadState() {
+  const s = await api("/api/state");
+  agents = Object.fromEntries(s.agents.map(a => [a.key, a]));
+  $("#agents").innerHTML = s.agents.map(a => `<div class="agent-row ${a.available ? "" : "off"}" title="${esc(a.problem || a.via || "")}">
+      <span class="pip" style="background:${a.available ? a.color : "#555"}"></span>
+      <span>${esc(a.name)}</span>${a.available ? "" : '<span class="why">off</span>'}</div>`).join("");
+  $("#rooms").innerHTML = s.rooms.map(r => `<button class="room ${r.id === current ? "active" : ""}" data-id="${r.id}">
+      # ${esc(r.name)}${r.busy ? '<span class="dot"></span>' : ""}</button>`).join("")
+      || '<div style="padding:6px 16px;color:var(--side-muted);font-size:13px">No chats yet</div>';
+  document.querySelectorAll(".room").forEach(b => b.onclick = () => openRoom(b.dataset.id));
+  return s;
+}
+
+async function openRoom(id) {
+  current = id; lastId = 0;
+  location.hash = id;
+  $("#log").innerHTML = "";
+  await poll(true);
+  loadState();
+  $("#text").focus();
+}
+
+async function poll(first) {
+  clearTimeout(pollTimer);
+  if (!current) return;
+  try {
+    const r = await api(`/api/rooms/${current}?since=${lastId}`);
+    if (first) {
+      $("#title").textContent = "# " + r.name;
+      $("#folder").textContent = r.cwd ? "📁 " + r.cwd : "";
+      $("#rounds").value = String(r.rounds);
+      if (!r.messages.length) renderEmpty();
+    }
+    const log = $("#log");
+    const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    r.messages.forEach(renderMessage);
+    if (r.messages.length) lastId = r.messages[r.messages.length - 1].id;
+    if (r.messages.length && (atBottom || first)) log.scrollTop = log.scrollHeight;
+    const t = Object.entries(r.thinking).map(([k, s]) => `${who(k).name} (${s}s)`);
+    $("#typing").textContent = t.length ? t.join(", ") + (t.length > 1 ? " are" : " is") + " thinking…" : "";
+    if (busy !== r.busy) { busy = r.busy; loadState(); }
+    $("#send").disabled = busy; $("#again").disabled = busy; $("#stop").disabled = !busy;
+    if (first) $("#title").textContent = "# " + r.name;
+  } catch (e) { $("#typing").textContent = "Lost connection to chatroom: " + e.message; }
+  pollTimer = setTimeout(poll, busy ? 1000 : 2500);
+}
+
+async function send() {
+  const text = $("#text").value.trim();
+  if (!text) return;
+  if (!current) { const r = await api("/api/rooms", {name: "", cwd: "", rounds: 1}); current = r.id; location.hash = r.id; }
+  try {
+    await api(`/api/rooms/${current}/messages`, {text});
+    $("#text").value = ""; autosize();
+    busy = true; await poll(lastId === 0); loadState();
+  } catch (e) { toast(e.message); }
+}
+
+function autosize() { const t = $("#text"); t.style.height = "auto"; t.style.height = t.scrollHeight + "px"; }
+$("#text").addEventListener("input", autosize);
+$("#text").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+$("#send").onclick = send;
+$("#again").onclick = async () => {
+  if (!current) return;
+  try { await api(`/api/rooms/${current}/again`, {}); busy = true; poll(); } catch (e) { toast(e.message); }
+};
+$("#stop").onclick = async () => { if (current) { await api(`/api/rooms/${current}/stop`, {}); poll(); } };
+$("#rounds").onchange = async () => {
+  if (current) await api(`/api/rooms/${current}/settings`, {rounds: +$("#rounds").value}).catch(e => toast(e.message));
+};
+$("#new").onclick = () => { $("#dlgform").reset(); $("#dlg").showModal(); $("#dname").focus(); };
+$("#dlg").addEventListener("close", async () => {
+  if ($("#dlg").returnValue !== "ok") return;
+  try {
+    const r = await api("/api/rooms", {name: $("#dname").value, cwd: $("#dcwd").value, rounds: +$("#drounds").value});
+    await openRoom(r.id);
+  } catch (e) { toast(e.message); }
+});
+
+(async () => {
+  const s = await loadState();
+  const fromHash = location.hash.slice(1);
+  if (fromHash && s.rooms.some(r => r.id === fromHash)) openRoom(fromHash);
+  else if (s.rooms.length) openRoom(s.rooms[0].id);
+  else { renderEmpty(); $("#send").disabled = false; $("#again").disabled = true; $("#stop").disabled = true; }
+  setInterval(loadState, 10000);
+})();
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    sys.exit(main())
