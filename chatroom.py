@@ -57,10 +57,36 @@ def _which_working(candidates, version_args=("--version",)):
 class Agent:
     key = name = ""
     color = "#888"
+    EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 
     def __init__(self):
         self.path = None
         self.problem = ""
+        self.model = self.effort = ""        # the chosen settings; "" means the tool's own default
+        self.models: list[dict] = []         # [{"value", "label", "efforts": [...]}]
+        self.default_model = self.default_effort = ""   # what the tool uses when nothing is chosen
+
+    def load_options(self):
+        """Fill models and defaults. Runs once at startup, after detect()."""
+
+    def efforts_for(self, model: str) -> list[str]:
+        for m in self.models:
+            if m["value"] == (model or self.default_model):
+                return m["efforts"]
+        return self.EFFORTS
+
+    def set_choice(self, model: str, effort: str):
+        if model and model not in {m["value"] for m in self.models}:
+            raise ValueError(f"{self.name} has no model {model!r}.")
+        if effort and effort not in self.efforts_for(model):
+            raise ValueError(f"{model or 'This model'} doesn't support effort {effort!r}.")
+        self.model, self.effort = model, effort
+
+    def label(self) -> str:
+        """The model and effort a reply was made with, for display."""
+        model = self.model or self.default_model or "default model"
+        effort = self.effort or self.default_effort
+        return f"{model} · {effort}" if effort else model
 
     def detect(self):
         raise NotImplementedError
@@ -83,7 +109,10 @@ class Agent:
 
     def info(self) -> dict:
         return {"key": self.key, "name": self.name, "color": self.color,
-                "available": self.available, "problem": self.problem}
+                "available": self.available, "problem": self.problem,
+                "model": self.model, "effort": self.effort, "label": self.label(),
+                "models": self.models, "default_model": self.default_model,
+                "default_effort": self.default_effort, "efforts": self.efforts_for(self.model)}
 
 
 class ClaudeAgent(Agent):
@@ -93,8 +122,23 @@ class ClaudeAgent(Agent):
         self.path = _which_working(["claude", str(HOME / ".local/bin/claude")])
         self.problem = "" if self.path else "Claude Code's `claude` command wasn't found."
 
+    def load_options(self):
+        self.models = [{"value": v, "label": l, "efforts": self.EFFORTS} for v, l in (
+            ("fable", "Fable (latest)"), ("opus", "Opus (latest)"),
+            ("sonnet", "Sonnet (latest)"), ("haiku", "Haiku (latest)"))]
+        try:
+            cfg = json.loads((HOME / ".claude/settings.json").read_text())
+        except (OSError, ValueError):
+            cfg = {}
+        self.default_model = cfg.get("model", "")
+        self.default_effort = cfg.get("effortLevel", "")
+        if self.default_model and self.default_model not in {m["value"] for m in self.models}:
+            self.models.append({"value": self.default_model, "label": self.default_model, "efforts": self.EFFORTS})
+
     def command(self, prompt, cwd, out_file):
         return [self.path, "-p", prompt, "--output-format", "json",
+                *(["--model", self.model] if self.model else []),
+                *(["--effort", self.effort] if self.effort else []),
                 "--tools", "Read,Grep,Glob",          # read-only file access, no shell or edits
                 "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch",  # second layer if --tools changes
                 "--no-session-persistence",           # don't add these calls to your chat history
@@ -119,8 +163,31 @@ class CodexAgent(Agent):
         ])
         self.problem = "" if self.path else "No working `codex` command (checked PATH and the ChatGPT app)."
 
+    def load_options(self):
+        try:
+            out = subprocess.run([self.path, "debug", "models"], capture_output=True, text=True, timeout=30).stdout
+            catalog = [m for m in json.loads(out).get("models", []) if m.get("visibility") == "list"]
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            catalog = []
+        # "ultra" and "persistent" are for long-running delegated tasks, not chat replies.
+        self.models = [{"value": m["slug"], "label": m.get("display_name") or m["slug"],
+                        "efforts": [r["effort"] for r in m.get("supported_reasoning_levels", [])
+                                    if r.get("effort") in self.EFFORTS],
+                        "default_effort": m.get("default_reasoning_level", "")} for m in catalog]
+        try:
+            cfg = (HOME / ".codex/config.toml").read_text()
+        except OSError:
+            cfg = ""
+        top = cfg.split("\n[", 1)[0]    # only top-level keys, not ones inside [sections]
+        found = dict(re.findall(r'(?m)^(model|model_reasoning_effort)\s*=\s*"([^"]*)"', top))
+        self.default_model = found.get("model", "")
+        self.default_effort = found.get("model_reasoning_effort", "") or next(
+            (m["default_effort"] for m in self.models if m["value"] == self.default_model), "")
+
     def command(self, prompt, cwd, out_file):
         return [self.path, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
+                *(["-m", self.model] if self.model else []),
+                *(["-c", f'model_reasoning_effort="{self.effort}"'] if self.effort else []),
                 "-C", str(cwd), "-o", str(out_file), prompt]
 
     def parse(self, stdout, out_file):
@@ -143,6 +210,7 @@ class GeminiAgent(Agent):
         super().__init__()
         self.api_key = ""
         self.model = os.environ.get("CHATROOM_GEMINI_MODEL", "")
+    API_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
 
     @property
     def can_read_files(self) -> bool:
@@ -157,7 +225,6 @@ class GeminiAgent(Agent):
             return
         if via != "agy" and key:
             self.api_key, self.path = key, "api"
-            self.model = self.model or "gemini-4-neon"
             return
         self.problem = ("Needs setup: install the Antigravity CLI (agy) and sign in, "
                         "or set GEMINI_API_KEY (see README).")
@@ -169,7 +236,8 @@ class GeminiAgent(Agent):
         import urllib.error
         import urllib.request
         body = json.dumps({"contents": [{"role": "user", "parts": [{"text": prompt}]}]}).encode()
-        req = urllib.request.Request(self.API_URL.format(model=self.model), data=body, method="POST",
+        model = self.model or self.default_model
+        req = urllib.request.Request(self.API_URL.format(model=model), data=body, method="POST",
                                      headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key})
         try:
             with urllib.request.urlopen(req, timeout=AGENT_TIMEOUT) as resp:
@@ -190,9 +258,44 @@ class GeminiAgent(Agent):
             raise AgentError(f"Gemini returned no answer ({reason}).")
         return text
 
+    def load_options(self):
+        if self.api_key:
+            self.models = [{"value": m, "label": m, "efforts": []} for m in self.API_MODELS]
+            self.default_model = self.API_MODELS[0]
+            return
+        if not self.path:
+            return
+        try:
+            out = subprocess.run([self.path, "models"], capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        # agy lists one entry per model and effort, like "gemini-4-neon-high<TAB>Gemini 4 Neon (High)";
+        # group them into a model plus its efforts. Orchestrators are for delegating, not chat.
+        families: dict[str, dict] = {}
+        for line in out.splitlines():
+            slug, _, title = line.partition("\t")
+            m = re.fullmatch(r"(.+)-(low|medium|high|xhigh|max)", slug.strip())
+            if not m or not title or "orchestrator" in slug:
+                continue
+            fam = families.setdefault(m.group(1), {"value": m.group(1), "label": re.sub(r"\s*\([^)]*\)$", "", title),
+                                                   "efforts": []})
+            fam["efforts"].append(m.group(2))
+        for fam in families.values():
+            fam["efforts"].sort(key=self.EFFORTS.index)
+        self.models = list(families.values())
+        try:
+            cfg = json.loads((HOME / ".gemini/antigravity-cli/settings.json").read_text())
+        except (OSError, ValueError):
+            cfg = {}
+        saved = re.fullmatch(r"(.+?)(?:-(low|medium|high|xhigh|max))?", cfg.get("model", "") or "")
+        if saved and saved.group(1):
+            self.default_model, self.default_effort = saved.group(1), saved.group(2) or ""
+        else:   # agy's built-in default as of version 1.5 (its log names it "Gemini 4 Neon (High)")
+            self.default_model, self.default_effort = "gemini-4-neon", "high"
+
     def info(self):
         d = super().info()
-        d["via"] = f"Gemini API, {self.model}" if self.api_key else "Antigravity CLI (agy)"
+        d["via"] = "Gemini API" if self.api_key else "Antigravity CLI (agy)"
         return d
 
     def command(self, prompt, cwd, out_file):
@@ -200,12 +303,16 @@ class GeminiAgent(Agent):
         # would need approval, so the agent can read but not change anything.
         settings = {"agentMode": "plan", "toolPermission": "request-review", "trustedWorkspaces": [str(cwd)]}
         # agy prefers shell commands for reading, which headless runs refuse; point it at its own tools.
-        hint = ("Use only view_file, grep_search, list_dir and find_by_name to read files. "
-                "You can't run shell commands or change files.\n\n")
+        # Without the first sentence some models answer in plan mode by writing a plan file instead.
+        hint = ("Answer directly in your reply, as chat text. Don't write a plan, an artifact or any file, "
+                "and don't ask for approval. Use only view_file, grep_search, list_dir and find_by_name to "
+                "read files. You can't run shell commands or change files.\n\n")
         cmd = [self.path, "-p", hint + prompt, "--output-format", "json", "--mode", "plan",
                "--print-timeout", f"{AGENT_TIMEOUT}s", "--settings", json.dumps(settings)]
         if self.model:
             cmd += ["--model", self.model]
+        if self.effort:
+            cmd += ["--effort", self.effort]
         return cmd
 
     def parse(self, stdout, out_file):
@@ -418,10 +525,11 @@ class Room:
             def work(agent=agent, prompt=prompt):
                 with self.lock:
                     self.status[agent.key] = time.time()
+                used = agent.label()   # read before the call, in case the settings change meanwhile
                 try:
                     reply = self.run_agent(agent, prompt)
                     if not self.cancel.is_set():
-                        self.add(agent.key, reply)
+                        self.add(agent.key, reply, model=used)
                 except AgentError as e:
                     if not self.cancel.is_set():
                         self.add(agent.key, str(e), kind="error")
@@ -620,6 +728,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(HTTPStatus.BAD_REQUEST, {"error": f"Not a folder: {cwd}"})
                 room = self.rooms.create((body.get("name") or "").strip(), cwd, int(body.get("rounds", 1)))
                 return self._send(HTTPStatus.OK, room.summary())
+            m = re.fullmatch(r"/api/agents/(\w+)", self.path)
+            if m:
+                agent = AGENTS.get(m.group(1))
+                if not agent or not agent.available:
+                    return self._send(HTTPStatus.NOT_FOUND, {"error": "No such agent."})
+                agent.set_choice(str(body.get("model") or ""), str(body.get("effort") or ""))
+                save_agent_settings()
+                return self._send(HTTPStatus.OK, agent.info())
             m = re.fullmatch(r"/api/rooms/([\w\-]+)/(messages|again|stop|settings)", self.path)
             if not m:
                 return self._send(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -651,6 +767,37 @@ class Handler(BaseHTTPRequestHandler):
 
 
 LAN_TOKEN_FILE = ROOMS_DIR / ".lan-token"
+AGENT_SETTINGS_FILE = ROOMS_DIR / "agents.json"
+_settings_lock = threading.Lock()
+
+
+def load_agent_settings():
+    try:
+        saved = json.loads(AGENT_SETTINGS_FILE.read_text())
+    except (OSError, ValueError):
+        return
+    for key, choice in saved.items():
+        agent = AGENTS.get(key)
+        if agent and agent.available and isinstance(choice, dict):
+            try:
+                agent.set_choice(choice.get("model", ""), choice.get("effort", ""))
+            except ValueError:
+                pass   # that model or effort is no longer offered: fall back to the default
+
+
+def save_agent_settings():
+    with _settings_lock:
+        try:
+            saved = json.loads(AGENT_SETTINGS_FILE.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        for a in AGENTS.values():
+            if a.available:
+                saved[a.key] = {"model": a.model, "effort": a.effort}
+        AGENT_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = AGENT_SETTINGS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(saved, indent=2))
+        tmp.replace(AGENT_SETTINGS_FILE)
 
 
 def lan_token() -> str:
@@ -691,7 +838,11 @@ def main(argv=None):
     print("Checking agents…", flush=True)
     for agent in AGENTS.values():
         agent.detect()
-        print(f"  {agent.name:<7} {'ready' if agent.available else agent.problem}", flush=True)
+        if agent.available:
+            agent.load_options()
+    load_agent_settings()
+    for agent in AGENTS.values():
+        print(f"  {agent.name:<7} {'ready, ' + agent.label() if agent.available else agent.problem}", flush=True)
 
     Handler.rooms = Rooms()
     Handler.port = a.port
@@ -763,6 +914,12 @@ PAGE = r"""<!DOCTYPE html>
   .agent-row .pip { width: 8px; height: 8px; border-radius: 50%; }
   .agent-row.off { color: var(--side-muted); }
   .agent-row .why { font-size: 12px; color: var(--side-muted); }
+  button.agent-row { width: 100%; background: none; border: 0; color: inherit; font: inherit; text-align: left;
+                     cursor: pointer; border-radius: 6px; padding: 4px 6px; margin: 0 -6px; align-items: flex-start; }
+  button.agent-row:hover { background: rgba(255,255,255,.08); }
+  .agent-row .pip { margin-top: 6px; flex: none; }
+  .agent-row .cfg { display: block; font-size: 12px; color: var(--side-muted); }
+  .msg .model { color: var(--muted); font-size: 12px; margin-left: 6px; }
 
   /* main */
   #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
@@ -872,6 +1029,19 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </form>
 </dialog>
+<dialog id="adlg">
+  <form method="dialog" id="adlgform">
+    <h3 id="atitle">Agent settings</h3>
+    <label for="amodel">Model</label>
+    <select id="amodel"></select>
+    <label for="aeffort">Effort</label>
+    <select id="aeffort"></select>
+    <div class="row">
+      <button class="btn" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" value="ok">Save</button>
+    </div>
+  </form>
+</dialog>
 <div id="toast"></div>
 
 <script>
@@ -968,7 +1138,7 @@ function renderMessage(m) {
   const el = document.createElement("div");
   el.className = "msg" + (m.kind === "error" ? " error" : "");
   el.innerHTML = `<div class="avatar" style="background:${w.color}">${esc(w.initial)}</div>
-    <div><div><span class="who">${esc(w.name)}</span><span class="when">${time(m.ts)}</span></div>
+    <div><div><span class="who">${esc(w.name)}</span>${m.model ? `<span class="model">${esc(m.model)}</span>` : ""}<span class="when">${time(m.ts)}</span></div>
     <div class="body">${m.kind === "error" ? "<p>⚠ " + esc(m.text) + "</p>" : md(m.text)}</div></div>`;
   log.append(el);
 }
@@ -983,9 +1153,13 @@ function renderEmpty() {
 async function loadState() {
   const s = await api("/api/state");
   agents = Object.fromEntries(s.agents.map(a => [a.key, a]));
-  $("#agents").innerHTML = s.agents.map(a => `<div class="agent-row ${a.available ? "" : "off"}" title="${esc(a.problem || a.via || "")}">
-      <span class="pip" style="background:${a.available ? a.color : "#555"}"></span>
-      <span>${esc(a.name)}</span>${a.available ? "" : '<span class="why">off</span>'}</div>`).join("");
+  $("#agents").innerHTML = s.agents.map(a => a.available
+    ? `<button class="agent-row" data-key="${a.key}" title="Change ${esc(a.name)}'s model and effort${a.via ? " (via " + esc(a.via) + ")" : ""}">
+        <span class="pip" style="background:${a.color}"></span>
+        <span>${esc(a.name)}<span class="cfg">${esc(a.label)}</span></span></button>`
+    : `<div class="agent-row off" title="${esc(a.problem)}"><span class="pip" style="background:#555"></span>
+        <span>${esc(a.name)}</span><span class="why">off</span></div>`).join("");
+  document.querySelectorAll("button.agent-row").forEach(b => b.onclick = () => openAgent(b.dataset.key));
   $("#rooms").innerHTML = s.rooms.map(r => `<button class="room ${r.id === current ? "active" : ""}" data-id="${r.id}">
       # ${esc(r.name)}${r.busy ? '<span class="dot"></span>' : ""}</button>`).join("")
       || '<div style="padding:6px 16px;color:var(--side-muted);font-size:13px">No chats yet</div>';
@@ -1052,6 +1226,32 @@ $("#stop").onclick = async () => { if (current) { await api(`/api/rooms/${curren
 $("#rounds").onchange = async () => {
   if (current) await api(`/api/rooms/${current}/settings`, {rounds: +$("#rounds").value}).catch(e => toast(e.message));
 };
+let editing = null;
+function effortOptions(a, model, chosen) {
+  const m = a.models.find(x => x.value === (model || a.default_model));
+  const efforts = m ? m.efforts : a.efforts;
+  $("#aeffort").disabled = !efforts.length;
+  const def = a.default_effort;
+  $("#aeffort").innerHTML = `<option value="">Default${def ? " (" + esc(def) + ")" : ""}</option>` +
+    efforts.map(e => `<option value="${esc(e)}" ${e === chosen ? "selected" : ""}>${esc(e)}</option>`).join("");
+}
+function openAgent(key) {
+  const a = agents[key]; editing = key;
+  $("#atitle").textContent = `${a.name} settings`;
+  $("#amodel").innerHTML = `<option value="">Default (${esc(a.default_model || "the tool's own")})</option>` +
+    a.models.map(m => `<option value="${esc(m.value)}" ${m.value === a.model ? "selected" : ""}>${esc(m.label)}</option>`).join("");
+  effortOptions(a, a.model, a.effort);
+  $("#adlg").showModal();
+}
+$("#amodel").onchange = () => effortOptions(agents[editing], $("#amodel").value, $("#aeffort").value);
+$("#adlg").addEventListener("close", async () => {
+  if ($("#adlg").returnValue !== "ok" || !editing) return;
+  try {
+    const a = await api(`/api/agents/${editing}`, {model: $("#amodel").value, effort: $("#aeffort").value});
+    toast(`${a.name}: ${a.label}`);
+    await loadState();
+  } catch (e) { toast(e.message); }
+});
 $("#new").onclick = () => { $("#dlgform").reset(); $("#dlg").showModal(); $("#dname").focus(); };
 $("#dlg").addEventListener("close", async () => {
   if ($("#dlg").returnValue !== "ok") return;

@@ -93,6 +93,10 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
   it disagrees and what they missed. Set 0 to 3 discussion rounds per chat, or press
   **Another round**.
 - **@claude, @codex or @gemini** asks just that agent.
+- **Model and effort:** the sidebar shows each agent's model and effort level; click
+  an agent to change them. The choices are remembered, and each reply is labelled
+  with the model it came from. "Default" uses the tool's own setting (for example
+  `model` in `~/.codex/config.toml`).
 - **Project folder (optional):** give a chat a folder and Claude and Codex can
   read its files to answer questions about it.
 - Chats are saved to `~/.chatshare/rooms/` and show up in chatshare as the
@@ -104,7 +108,7 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
 |--------|-----|-------------------|
 | Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. |
 | Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. |
-| Gemini | Antigravity CLI `agy -p` if installed; otherwise the Gemini API if `GEMINI_API_KEY` is set. `CHATROOM_GEMINI_MODEL` picks the model. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
+| Gemini | Antigravity CLI `agy -p` if installed; otherwise the Gemini API if `GEMINI_API_KEY` is set. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
 
 Calls use `--no-session-persistence` (Claude) and `--ephemeral` (Codex), so the
 chat room's calls don't fill up your real chat history. Each call gets the whole
