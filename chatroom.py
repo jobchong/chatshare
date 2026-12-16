@@ -890,7 +890,7 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>chatroom</title>
 <style>
-  /* Follows the Claude desktop app: warm neutrals, a clay accent, serif replies, one centred column. */
+  /* Follows the Claude desktop app: warm neutrals, a clay accent, one centred column, one font. */
   :root {
     --bg: #faf9f5; --fg: #141413; --fg2: #3d3d3a; --muted: #73726c; --line: #e5e3d8; --hover: rgba(20,20,19,.045);
     --side-bg: #f5f4ed; --side-active: rgba(20,20,19,.07); --card: #ffffff; --bubble: #f0eee6;
@@ -898,7 +898,6 @@ PAGE = r"""<!DOCTYPE html>
     --shadow: 0 1px 2px rgba(0,0,0,.04), 0 4px 16px rgba(0,0,0,.05);
     --col: 760px;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    --serif: ui-serif, "Iowan Old Style", "Charter", Georgia, Cambria, serif;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #262624; --fg: #faf9f5; --fg2: #c2c0b6; --muted: #9c9a92; --line: #3a3a36; --hover: rgba(255,255,255,.05);
@@ -914,7 +913,7 @@ PAGE = r"""<!DOCTYPE html>
   /* sidebar */
   #side { width: 260px; flex: none; background: var(--side-bg); color: var(--fg2); border-right: 1px solid var(--line);
           display: flex; flex-direction: column; }
-  #side h1 { font: 600 18px/1.2 var(--serif); margin: 0; padding: 18px 18px 14px; color: var(--fg); }
+  #side h1 { font: 600 18px/1.2 var(--sans); margin: 0; padding: 18px 18px 14px; color: var(--fg); }
   #side .section { padding: 10px 18px 4px; font-size: 12px; color: var(--muted); display: flex;
                    justify-content: space-between; align-items: center; }
   #side .section button { background: none; border: 0; color: var(--muted); font-size: 18px; line-height: 1;
@@ -947,7 +946,7 @@ PAGE = r"""<!DOCTYPE html>
   #log { flex: 1; overflow-y: auto; padding: 8px 20px 12px; }
   #log > *, #typing, #box { width: 100%; max-width: var(--col); margin-left: auto; margin-right: auto; }
   .empty { color: var(--muted); text-align: center; margin-top: 20vh !important; }
-  .empty h3 { font: 400 28px/1.25 var(--serif); color: var(--fg); margin: 0 0 8px; }
+  .empty h3 { font: 400 28px/1.25 var(--sans); color: var(--fg); margin: 0 0 8px; }
 
   .msg { display: flex; gap: 12px; padding: 10px 0; }
   .avatar { width: 28px; height: 28px; border-radius: 50%; flex: none; color: #fff; font-weight: 600;
@@ -955,8 +954,8 @@ PAGE = r"""<!DOCTYPE html>
   .msg > div:last-child { min-width: 0; flex: 1; }
   .msg .who { font-weight: 600; font-size: 14px; }
   .msg .model, .msg .when { color: var(--muted); font-size: 12px; margin-left: 8px; }
-  .msg .body { overflow-wrap: anywhere; font: 16.5px/1.65 var(--serif); color: var(--fg); margin-top: 2px; }
-  .msg.you .body { font: 15px/1.55 var(--sans); background: var(--bubble); padding: 10px 14px;
+  .msg .body { overflow-wrap: anywhere; font: 15.5px/1.6 var(--sans); color: var(--fg); margin-top: 2px; }
+  .msg.you .body { background: var(--bubble); padding: 10px 14px;
                    border-radius: 14px; display: inline-block; max-width: 100%; }
   .msg.you .avatar { background: var(--fg2) !important; }
   .msg .body > :first-child { margin-top: 0; }
@@ -1002,7 +1001,7 @@ PAGE = r"""<!DOCTYPE html>
   dialog { border: 1px solid var(--line); border-radius: 16px; padding: 22px; width: min(440px, 92vw);
            background: var(--card); color: var(--fg); box-shadow: 0 12px 40px rgba(0,0,0,.18); }
   dialog::backdrop { background: rgba(20,20,19,.3); }
-  dialog h3 { margin: 0 0 14px; font: 500 20px/1.3 var(--serif); }
+  dialog h3 { margin: 0 0 14px; font: 500 20px/1.3 var(--sans); }
   dialog label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 5px; }
   dialog input, dialog select { width: 100%; font: inherit; padding: 8px 10px; border-radius: 9px;
                                 border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
