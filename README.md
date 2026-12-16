@@ -104,7 +104,7 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
 |--------|-----|-------------------|
 | Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. |
 | Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. |
-| Gemini | Gemini API if `GEMINI_API_KEY` is set (default model `gemini-4-neon`, change with `CHATROOM_GEMINI_MODEL`); otherwise the Gemini CLI | The API has no tools at all. The CLI relies on its default of refusing tools that need approval. |
+| Gemini | Antigravity CLI `agy -p` if installed; otherwise the Gemini API if `GEMINI_API_KEY` is set. `CHATROOM_GEMINI_MODEL` picks the model. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
 
 Calls use `--no-session-persistence` (Claude) and `--ephemeral` (Codex), so the
 chat room's calls don't fill up your real chat history. Each call gets the whole
@@ -112,13 +112,13 @@ chat as context, so every message costs a call per agent against each tool's own
 plan or credits.
 
 **Gemini setup.** Use one of these:
-- **Gemini CLI** with your Google account: run `gemini` once and sign in with
-  your personal Google account. If `GEMINI_API_KEY` is also set, start chatroom
-  with `CHATROOM_GEMINI_VIA=cli` so it uses the CLI. Google Workspace accounts
-  also need `GOOGLE_CLOUD_PROJECT` set, or the CLI hangs and then fails to sign in.
-- **Gemini API:** set `GEMINI_API_KEY` (from AI Studio). Used automatically when set.
+- **Antigravity CLI** (uses your Google sign-in and Antigravity plan): install it with
+  `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once
+  to sign in and trust a folder. Used automatically when installed.
+- **Gemini API:** set `GEMINI_API_KEY` (from AI Studio). Billed per use.
 
-Antigravity's own agent isn't used: its `agentapi` only works from inside Antigravity.
+`CHATROOM_GEMINI_VIA=agy` or `=api` forces one. The old Gemini CLI isn't supported:
+Google no longer lets personal accounts use it.
 
 **Limits.** "Read-only" means the agents can't change your files. They can still
 *read* anything the folder and their tools allow, and what one agent says is

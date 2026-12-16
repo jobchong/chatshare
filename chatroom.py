@@ -129,10 +129,10 @@ class CodexAgent(Agent):
 
 
 class GeminiAgent(Agent):
-    """Gemini through the API when GEMINI_API_KEY is set, else through the Gemini CLI.
+    """Gemini through the Antigravity CLI (`agy`, your Google sign-in) or the Gemini API key.
 
-    The CLI follows its own saved sign-in, which for Google Workspace accounts also needs
-    GOOGLE_CLOUD_PROJECT; without it the CLI hangs for minutes and then fails.
+    Google no longer lets personal accounts use the Gemini CLI, so it isn't supported here.
+    CHATROOM_GEMINI_VIA picks one: "agy", "api", or unset for agy when installed, else the API.
     """
     key, name, color = "gemini", "Gemini", "#4f7cf7"
     API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -140,28 +140,28 @@ class GeminiAgent(Agent):
     def __init__(self):
         super().__init__()
         self.api_key = ""
-        self.model = os.environ.get("CHATROOM_GEMINI_MODEL", "gemini-4-neon")
+        self.model = os.environ.get("CHATROOM_GEMINI_MODEL", "")
 
     @property
     def can_read_files(self) -> bool:
         return not self.api_key
 
     def detect(self):
-        via = os.environ.get("CHATROOM_GEMINI_VIA", "").lower()   # "api", "cli", or "" for automatic
+        via = os.environ.get("CHATROOM_GEMINI_VIA", "").lower()
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
-        self.api_key = key if via != "cli" else ""
-        if self.api_key:
-            self.path, self.problem = "api", ""
+        self.api_key, self.problem = "", ""
+        self.path = None if via == "api" else _which_working(["agy", str(HOME / ".local/bin/agy")])
+        if self.path:
             return
-        if via == "api":
-            self.path, self.problem = None, "CHATROOM_GEMINI_VIA=api, but GEMINI_API_KEY isn't set."
+        if via != "agy" and key:
+            self.api_key, self.path = key, "api"
+            self.model = self.model or "gemini-4-neon"
             return
-        # The CLI uses whatever account it's signed in with (run `gemini` once to sign in).
-        self.path = _which_working(["gemini"])
-        self.problem = "" if self.path else "Needs setup: install the Gemini CLI or set GEMINI_API_KEY (see README)."
+        self.problem = ("Needs setup: install the Antigravity CLI (agy) and sign in, "
+                        "or set GEMINI_API_KEY (see README).")
 
     def call(self, prompt: str) -> str | None:
-        """Answer through the API, or return None to run the CLI instead."""
+        """Answer through the API, or return None to run agy instead."""
         if not self.api_key:
             return None
         import urllib.error
@@ -190,17 +190,36 @@ class GeminiAgent(Agent):
 
     def info(self):
         d = super().info()
-        d["via"] = f"API, {self.model}" if self.api_key else "Gemini CLI"
+        d["via"] = f"Gemini API, {self.model}" if self.api_key else "Antigravity CLI (agy)"
         return d
 
     def command(self, prompt, cwd, out_file):
-        return [self.path, prompt, "-o", "json"]   # default approval mode: tools needing approval are refused
+        # Plan mode researches without writing, and headless runs refuse any tool call that
+        # would need approval, so the agent can read but not change anything.
+        settings = {"agentMode": "plan", "toolPermission": "request-review", "trustedWorkspaces": [str(cwd)]}
+        # agy prefers shell commands for reading, which headless runs refuse; point it at its own tools.
+        hint = ("Use only view_file, grep_search, list_dir and find_by_name to read files. "
+                "You can't run shell commands or change files.\n\n")
+        cmd = [self.path, "-p", hint + prompt, "--output-format", "json", "--mode", "plan",
+               "--print-timeout", f"{AGENT_TIMEOUT}s", "--settings", json.dumps(settings)]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd
 
     def parse(self, stdout, out_file):
         start = stdout.find("{")
         data = json.loads(stdout[start:]) if start >= 0 else {}
+        conv = data.get("conversation_id", "")
+        if re.fullmatch(r"[0-9a-f-]{36}", conv or ""):
+            # agy saves every run; delete this one, as Claude and Codex are told not to save theirs.
+            try:
+                subprocess.run([self.path, "conversations", "clean", "--yes", conv],
+                               capture_output=True, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
         if data.get("error"):
-            raise AgentError(str(data["error"].get("message", data["error"])))
+            err = data["error"]
+            raise AgentError(str(err.get("message", err) if isinstance(err, dict) else err))
         return (data.get("response") or "").strip()
 
 
