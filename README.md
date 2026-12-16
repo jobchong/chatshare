@@ -124,8 +124,16 @@ Google no longer lets personal accounts use it.
 *read* anything the folder and their tools allow, and what one agent says is
 passed to the others, so a malicious instruction hidden in a project file could
 leak something from one provider's answer to another's. Point chats only at
-folders you'd be happy to paste into any of the three. The server listens only on
-127.0.0.1 and refuses requests from other sites.
+folders you'd be happy to paste into any of the three. By default the server
+listens only on 127.0.0.1 and refuses requests from other sites.
+
+**Other devices on your network.** Start with `python3 chatroom.py --lan`. It prints
+a link with an access token: open it once on each phone or laptop, and a cookie
+remembers it for a year. Without the token other devices get nothing. Anyone with
+the link can use your agents, so use this only on a network you trust (the
+connection is plain HTTP). The token is kept in `~/.chatshare/rooms/.lan-token`;
+delete that file and restart to change it. macOS may ask whether Python may accept
+incoming connections the first time.
 
 ## Packets
 

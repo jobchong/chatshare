@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hmac
 import json
 import os
 import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -529,6 +531,7 @@ class Rooms:
 class Handler(BaseHTTPRequestHandler):
     rooms: Rooms
     port: int
+    lan_token = ""   # set with --lan: other devices need it, through a cookie the startup link sets
     server_version = f"chatroom/{VERSION}"
 
     def log_message(self, fmt, *args):  # quiet
@@ -538,10 +541,33 @@ class Handler(BaseHTTPRequestHandler):
     # only from our own page (the custom header can't be sent cross-site without CORS approval).
     def _allowed(self, write: bool) -> bool:
         host = (self.headers.get("Host") or "").split(":")[0]
-        if host not in ("127.0.0.1", "localhost"):
+        local = host in ("127.0.0.1", "localhost") and self.client_address[0] in ("127.0.0.1", "::1")
+        if not local and not self._has_token():
             return False
         if write and self.headers.get("X-Chatroom") != "1":
             return False
+        return True
+
+    def _has_token(self) -> bool:
+        if not self.lan_token:
+            return False
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "chatroom_token" and hmac.compare_digest(value, self.lan_token):
+                return True
+        return False
+
+    def _login(self, query: str) -> bool:
+        """`/?token=…` from the startup link: remember the token in a cookie and drop it from the URL."""
+        given = dict(p.split("=", 1) for p in query.split("&") if "=" in p).get("token", "")
+        if not (self.lan_token and given and hmac.compare_digest(given, self.lan_token)):
+            return False
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Set-Cookie", f"chatroom_token={self.lan_token}; Path=/; Max-Age=31536000; "
+                                       "HttpOnly; SameSite=Strict")
+        self.send_header("Location", "/")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
         return True
 
     def _send(self, status, body, ctype="application/json"):
@@ -561,9 +587,12 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
-        if not self._allowed(False):
-            return self._send(HTTPStatus.FORBIDDEN, {"error": "forbidden"})
         path, _, query = self.path.partition("?")
+        if path == "/" and "token=" in query and self._login(query):
+            return
+        if not self._allowed(False):
+            msg = "Open the link chatroom printed when it started." if self.lan_token else "forbidden"
+            return self._send(HTTPStatus.FORBIDDEN, {"error": msg})
         params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
         if path == "/":
             return self._send(HTTPStatus.OK, PAGE.encode(), "text/html; charset=utf-8")
@@ -621,10 +650,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.BAD_REQUEST, {"error": str(e)})
 
 
+LAN_TOKEN_FILE = ROOMS_DIR / ".lan-token"
+
+
+def lan_token() -> str:
+    """The access token for other devices, kept across restarts so their cookies keep working."""
+    try:
+        token = LAN_TOKEN_FILE.read_text().strip()
+        if len(token) >= 32:
+            return token
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(32)
+    LAN_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(LAN_TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(token)
+    return token
+
+
+def lan_address() -> str:
+    """This machine's address on the local network (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="chatroom", description="Local group chat with Claude Code, Codex and Gemini.")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true", help="don't open the browser")
+    ap.add_argument("--lan", action="store_true",
+                    help="also accept other devices on your network (they open a link with an access token)")
     ap.add_argument("--version", action="version", version=VERSION)
     a = ap.parse_args(argv)
 
@@ -636,12 +696,16 @@ def main(argv=None):
     Handler.rooms = Rooms()
     Handler.port = a.port
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+        server = ThreadingHTTPServer(("0.0.0.0" if a.lan else "127.0.0.1", a.port), Handler)
     except OSError as e:
         print(f"chatroom: can't listen on port {a.port}: {e}", file=sys.stderr)
         return 1
     url = f"http://127.0.0.1:{a.port}/"
     print(f"chatroom running at {url}  (Ctrl+C to stop)", flush=True)
+    if a.lan:
+        Handler.lan_token = lan_token()
+        print(f"On other devices on your network, open once:\n  http://{lan_address()}:{a.port}/?token={Handler.lan_token}\n"
+              f"Anyone with that link can use your agents. Delete {LAN_TOKEN_FILE} to change it.", flush=True)
     if not a.no_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
     try:
