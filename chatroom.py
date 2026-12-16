@@ -587,11 +587,65 @@ class Room:
                 self.run_round(live, "direct")
                 return
             self.run_round(live, "blind", hide_after=index, label="Independent answers")
-            for n in range(int(self.data.get("rounds", 1))):
+            rounds = int(self.data.get("rounds", 1))
+            if rounds and not self.cancel.is_set() and self.agreed(index):
+                return
+            for n in range(rounds):
                 self.run_round(live, "discuss", label="Discussion" if n == 0 else f"Discussion, round {n + 1}")
 
         self.start(flow)
         return msg
+
+    def agreed(self, index: int) -> bool:
+        """After the independent answers: if they all reach the same conclusion, say so and skip the
+        discussion. A quick judge (Claude Haiku, no tools) decides; when in doubt they discuss."""
+        with self.lock:
+            msgs = self.data["messages"]
+            question = msgs[index]["text"]
+            answers = [m for m in msgs[index + 1:] if m.get("kind") == "message" and m["author"] in AGENTS]
+        judge = AGENTS["claude"]
+        if len(answers) < 2 or not judge.available:
+            return False
+        listing = "\n\n".join(f"<answer from=\"{AGENTS[m['author']].name}\">\n{m['text']}\n</answer>"
+                               for m in answers)
+        prompt = (
+            "Several AI agents answered the same question independently. Decide whether a discussion "
+            "between them would add anything.\n"
+            "Say agree=true only if they reach the same conclusion and none of them says something the "
+            "others contradict or would likely dispute. Differences in wording, detail or emphasis don't "
+            "count. If you're unsure, say agree=false.\n"
+            'Reply with only JSON: {"agree": true or false, "summary": "one short sentence: the shared '
+            'conclusion, or the main disagreement"}\n\n'
+            f"<question>\n{question[:4000]}\n</question>\n\n{listing[:MAX_TRANSCRIPT_CHARS]}"
+        )
+        cmd = [judge.path, "-p", prompt, "--model", "haiku", "--output-format", "json", "--tools", "",
+               "--no-session-persistence", "--strict-mcp-config", "--settings", json.dumps({"disableAllHooks": True})]
+        with self.lock:
+            self.status["chatroom"] = time.time()
+        try:
+            proc = subprocess.Popen(cmd, cwd=str(ROOMS_DIR), env=agent_env(), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    start_new_session=True)
+            with self.lock:
+                self.procs.append(proc)
+            try:
+                stdout, _ = proc.communicate(timeout=120)
+            finally:
+                with self.lock:
+                    self.procs.remove(proc)
+            text = json.loads(stdout).get("result") or ""
+            verdict = json.loads(text[text.find("{"):text.rfind("}") + 1])
+        except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
+            return False
+        finally:
+            with self.lock:
+                self.status.pop("chatroom", None)
+        if self.cancel.is_set() or verdict.get("agree") is not True:
+            return False
+        summary = " ".join(str(verdict.get("summary") or "").split())[:300]
+        self.add("system", f"**They agree, so I skipped the discussion.** {summary} "
+                           "Press *Another round* if you'd like them to discuss anyway.", kind="note")
+        return True
 
     def another_round(self):
         live = [k for k, a in AGENTS.items() if a.available]
@@ -990,6 +1044,7 @@ PAGE = r"""<!DOCTYPE html>
   .msg .body a { color: var(--accent); }
   .msg .body .ref { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
   .msg.error .body { color: var(--error); font: 14px/1.5 var(--sans); }
+  .msg.note .body { color: var(--fg2); font-size: 14px; }
   .divider { display: flex; align-items: center; gap: 12px; margin-top: 18px !important; margin-bottom: 6px !important;
              color: var(--muted); font-size: 12px; font-weight: 500; }
   .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
@@ -1192,7 +1247,8 @@ function renderMessage(m) {
   }
   const w = who(m.author);
   const el = document.createElement("div");
-  el.className = "msg" + (m.kind === "error" ? " error" : "") + (m.author === "you" ? " you" : "");
+  el.className = "msg" + (m.kind === "error" ? " error" : "") + (m.kind === "note" ? " note" : "") +
+                 (m.author === "you" ? " you" : "");
   el.innerHTML = `<div class="avatar" style="background:${w.color}">${esc(w.initial)}</div>
     <div><div><span class="who">${esc(w.name)}</span>${m.model ? `<span class="model">${esc(m.model)}</span>` : ""}<span class="when">${time(m.ts)}</span></div>
     <div class="body">${m.kind === "error" ? "<p>⚠ " + esc(m.text) + "</p>" : md(m.text)}</div></div>`;
@@ -1249,8 +1305,10 @@ async function poll(first) {
     r.messages.forEach(renderMessage);
     if (r.messages.length) lastId = r.messages[r.messages.length - 1].id;
     if (r.messages.length && (atBottom || first)) log.scrollTop = log.scrollHeight;
-    const t = Object.entries(r.thinking).map(([k, s]) => `${who(k).name} (${s}s)`);
-    $("#typing").textContent = t.length ? t.join(", ") + (t.length > 1 ? " are" : " is") + " thinking…" : "";
+    const judging = "chatroom" in r.thinking;
+    const t = Object.entries(r.thinking).filter(([k]) => k !== "chatroom").map(([k, s]) => `${who(k).name} (${s}s)`);
+    $("#typing").textContent = t.length ? t.join(", ") + (t.length > 1 ? " are" : " is") + " thinking…"
+      : judging ? "Checking whether they agree…" : "";
     if (busy !== r.busy) { busy = r.busy; loadState(); }
     $("#send").disabled = busy; $("#again").disabled = busy; $("#stop").disabled = !busy;
     if (first) $("#title").textContent = "# " + r.name;

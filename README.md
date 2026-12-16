@@ -92,6 +92,9 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
 - **Then a discussion.** Each agent reads the others' answers and replies with where
   it disagrees and what they missed. Set 0 to 3 discussion rounds per chat, or press
   **Another round**.
+- **No discussion when they agree.** After the independent answers, a quick check
+  (Claude Haiku, no tools) decides whether they reached the same conclusion. If so,
+  the discussion is skipped with a one-line note; **Another round** still starts one.
 - **@claude, @codex or @gemini** asks just that agent.
 - **Model and effort:** the sidebar shows each agent's model and effort level; click
   an agent to change them. The choices are remembered, and each reply is labelled
