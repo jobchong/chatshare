@@ -101,7 +101,7 @@ class Agent:
         """Agents that answer without a subprocess override this; None means run the command."""
         return None
 
-    def command(self, prompt: str, cwd: Path, out_file: Path) -> list[str]:
+    def command(self, prompt: str, cwd: Path, out_file: Path, web: bool = True) -> list[str]:
         raise NotImplementedError
 
     def parse(self, stdout: str, out_file: Path) -> str:
@@ -135,12 +135,15 @@ class ClaudeAgent(Agent):
         if self.default_model and self.default_model not in {m["value"] for m in self.models}:
             self.models.append({"value": self.default_model, "label": self.default_model, "efforts": self.EFFORTS})
 
-    def command(self, prompt, cwd, out_file):
+    def command(self, prompt, cwd, out_file, web=True):
+        # Read-only file tools, plus fetching pages and searching the web when the chat allows it.
+        # Headless runs can't ask for approval, so the allowed tools are pre-approved.
+        tools = "Read,Grep,Glob" + (",WebFetch,WebSearch" if web else "")
         return [self.path, "-p", prompt, "--output-format", "json",
                 *(["--model", self.model] if self.model else []),
                 *(["--effort", self.effort] if self.effort else []),
-                "--tools", "Read,Grep,Glob",          # read-only file access, no shell or edits
-                "--disallowedTools", "Bash,Edit,Write,NotebookEdit,WebFetch",  # second layer if --tools changes
+                "--tools", tools, "--allowedTools", tools,   # no shell or edits
+                "--disallowedTools", "Bash,Edit,Write,NotebookEdit" + ("" if web else ",WebFetch,WebSearch"),
                 "--no-session-persistence",           # don't add these calls to your chat history
                 "--strict-mcp-config",                # skip MCP servers: faster, fewer side effects
                 "--settings", json.dumps({"disableAllHooks": True})]
@@ -184,8 +187,11 @@ class CodexAgent(Agent):
         self.default_effort = found.get("model_reasoning_effort", "") or next(
             (m["default_effort"] for m in self.models if m["value"] == self.default_model), "")
 
-    def command(self, prompt, cwd, out_file):
-        return [self.path, "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
+    def command(self, prompt, cwd, out_file, web=True):
+        # --search turns on Codex's live web search; without it Codex still searches a cached index, so
+        # that is switched off explicitly. The sandbox blocks network access from commands either way.
+        return [self.path, *(["--search"] if web else []), "exec", "--sandbox", "read-only",
+                *([] if web else ["-c", 'web_search="disabled"']), "--ephemeral", "--skip-git-repo-check",
                 *(["-m", self.model] if self.model else []),
                 *(["-c", f'model_reasoning_effort="{self.effort}"'] if self.effort else []),
                 "-C", str(cwd), "-o", str(out_file), prompt]
@@ -300,7 +306,7 @@ class GeminiAgent(Agent):
         d["via"] = "Gemini API" if self.api_key else "Antigravity CLI (agy)"
         return d
 
-    def command(self, prompt, cwd, out_file):
+    def command(self, prompt, cwd, out_file, web=True):
         # Plan mode researches without writing, and headless runs refuse any tool call that
         # would need approval, so the agent can read but not change anything.
         settings = {"agentMode": "plan", "toolPermission": "request-review", "trustedWorkspaces": [str(cwd)]}
@@ -308,7 +314,8 @@ class GeminiAgent(Agent):
         # Without the first sentence some models answer in plan mode by writing a plan file instead.
         hint = ("Answer directly in your reply, as chat text. Don't write a plan, an artifact or any file, "
                 "and don't ask for approval. Use only view_file, grep_search, list_dir and find_by_name to "
-                "read files. You can't run shell commands or change files.\n\n")
+                "read files. You can't run shell commands or change files."
+                + ("" if web else " Don't search the web or open URLs.") + "\n\n")
         cmd = [self.path, "-p", hint + prompt, "--output-format", "json", "--mode", "plan",
                "--print-timeout", f"{AGENT_TIMEOUT}s", "--settings", json.dumps(settings)]
         if self.model:
@@ -369,13 +376,16 @@ def transcript(messages: list[dict], me: str, hide_after: int | None = None) -> 
     return text
 
 
-def build_prompt(agent: Agent, messages: list[dict], mode: str, others: list[str], hide_after=None) -> str:
+def build_prompt(agent: Agent, messages: list[dict], mode: str, others: list[str], hide_after=None,
+                 web: bool = True) -> str:
     others_names = ", ".join(AGENTS[o].name for o in others) or "no one else"
     intro = (
         f"You are {agent.name}, in a group chat with the user and other AI agents ({others_names}). "
         "The user asks questions to get several independent opinions and to see where you disagree.\n"
         + ("You can read files in the current folder if the question is about them, but you can't change "
            "anything.\n" if agent.can_read_files else "")
+        + ("You can search the web and open URLs when that helps, and say where facts came from.\n"
+           if web and agent.can_read_files else "")
     )
     if mode == "blind":
         task = ("The user just asked something. Answer it yourself. The others are answering at the same "
@@ -426,9 +436,9 @@ class Room:
             tmp.replace(self.path)
 
     @classmethod
-    def create(cls, name: str, cwd: str = "", rounds: int = 1) -> "Room":
+    def create(cls, name: str, cwd: str = "", rounds: int = 1, web: bool = True) -> "Room":
         rid = f"{dt.datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(2)}"
-        room = cls({"id": rid, "name": name or "new chat", "cwd": cwd, "rounds": rounds,
+        room = cls({"id": rid, "name": name or "new chat", "cwd": cwd, "rounds": rounds, "web": web,
                     "created": _now(), "updated": _now(), "messages": []})
         room.save()
         return room
@@ -451,7 +461,7 @@ class Room:
             now = time.time()
             return {
                 "id": self.id, "name": self.data["name"], "cwd": self.data.get("cwd", ""),
-                "rounds": self.data.get("rounds", 1),
+                "rounds": self.data.get("rounds", 1), "web": self.data.get("web", True),
                 "messages": [m for m in self.data["messages"] if m["id"] > since],
                 "thinking": {k: round(now - t) for k, t in self.status.items()},
                 "busy": bool(self.job and self.job.is_alive()),
@@ -472,7 +482,7 @@ class Room:
         WORK_DIR.mkdir(parents=True, exist_ok=True)
         return WORK_DIR
 
-    def run_agent(self, agent: Agent, prompt: str) -> str:
+    def run_agent(self, agent: Agent, prompt: str, web: bool = True) -> str:
         reply = agent.call(prompt)
         if reply is not None:
             if self.cancel.is_set():
@@ -480,7 +490,7 @@ class Room:
             return reply
         with tempfile.TemporaryDirectory(prefix="chatroom-") as tmp:
             out_file = Path(tmp) / "reply.txt"
-            proc = subprocess.Popen(agent.command(prompt, self.workdir(), out_file), cwd=self.workdir(),
+            proc = subprocess.Popen(agent.command(prompt, self.workdir(), out_file, web), cwd=self.workdir(),
                                     env=agent_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
             with self.lock:
@@ -519,17 +529,18 @@ class Room:
             self.add("system", label, kind="divider")
         with self.lock:
             msgs = list(self.data["messages"])
+            web = bool(self.data.get("web", True))
         threads = []
         for key in keys:
             agent = AGENTS[key]
-            prompt = build_prompt(agent, msgs, mode, [k for k in keys if k != key], hide_after)
+            prompt = build_prompt(agent, msgs, mode, [k for k in keys if k != key], hide_after, web)
 
             def work(agent=agent, prompt=prompt):
                 with self.lock:
                     self.status[agent.key] = time.time()
                 used = agent.label()   # read before the call, in case the settings change meanwhile
                 try:
-                    reply = self.run_agent(agent, prompt)
+                    reply = self.run_agent(agent, prompt, web)
                     if not self.cancel.is_set():
                         self.add(agent.key, reply, model=used)
                 except AgentError as e:
@@ -639,8 +650,8 @@ class Rooms:
             raise KeyError(rid)
         return room
 
-    def create(self, name, cwd, rounds):
-        room = Room.create(name, cwd, rounds)
+    def create(self, name, cwd, rounds, web=True):
+        room = Room.create(name, cwd, rounds, web)
         with self.lock:
             self.rooms[room.id] = room
         return room
@@ -738,7 +749,8 @@ class Handler(BaseHTTPRequestHandler):
                 cwd = (body.get("cwd") or "").strip()
                 if cwd and not Path(cwd).expanduser().is_dir():
                     return self._send(HTTPStatus.BAD_REQUEST, {"error": f"Not a folder: {cwd}"})
-                room = self.rooms.create((body.get("name") or "").strip(), cwd, int(body.get("rounds", 1)))
+                room = self.rooms.create((body.get("name") or "").strip(), cwd, int(body.get("rounds", 1)),
+                                         bool(body.get("web", True)))
                 return self._send(HTTPStatus.OK, room.summary())
             m = re.fullmatch(r"/api/agents/(\w+)", self.path)
             if m:
@@ -766,6 +778,8 @@ class Handler(BaseHTTPRequestHandler):
                 with room.lock:
                     if "rounds" in body:
                         room.data["rounds"] = max(0, min(3, int(body["rounds"])))
+                    if "web" in body:
+                        room.data["web"] = bool(body["web"])
                     if "name" in body and body["name"].strip():
                         room.data["name"] = body["name"].strip()[:80]
                     room.save()
@@ -1005,6 +1019,10 @@ PAGE = r"""<!DOCTYPE html>
   dialog label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 5px; }
   dialog input, dialog select { width: 100%; font: inherit; padding: 8px 10px; border-radius: 9px;
                                 border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  dialog label.check { display: flex; align-items: center; gap: 8px; color: var(--fg2); margin-top: 14px; }
+  dialog label.check input { width: auto; }
+  #head .toggle { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  #head .toggle input { accent-color: var(--accent); margin: 0; }
   dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
   #toast { position: fixed; bottom: 96px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
            padding: 8px 14px; border-radius: 10px; font-size: 13px; opacity: 0; transition: opacity .2s;
@@ -1025,6 +1043,7 @@ PAGE = r"""<!DOCTYPE html>
     <span class="meta" id="folder"></span>
     <label class="meta" for="rounds">Discussion rounds</label>
     <select id="rounds"><option>0</option><option>1</option><option>2</option><option>3</option></select>
+    <label class="meta toggle" title="Let the agents search the web and open URLs in this chat"><input type="checkbox" id="web"> Web</label>
   </header>
   <section id="log"></section>
   <div id="typing"></div>
@@ -1050,6 +1069,7 @@ PAGE = r"""<!DOCTYPE html>
     <input id="dcwd" placeholder="e.g. ~/git/myproject, so agents can read its files">
     <label for="drounds">Discussion rounds after the first answers</label>
     <select id="drounds"><option>0</option><option selected>1</option><option>2</option><option>3</option></select>
+    <label class="check"><input type="checkbox" id="dweb" checked> Let agents search the web and open URLs</label>
     <div class="row">
       <button class="btn" value="cancel" formnovalidate>Cancel</button>
       <button class="btn primary" value="ok" id="dok">Create</button>
@@ -1221,6 +1241,7 @@ async function poll(first) {
       $("#title").textContent = "# " + r.name;
       $("#folder").textContent = r.cwd ? "📁 " + r.cwd : "";
       $("#rounds").value = String(r.rounds);
+      $("#web").checked = r.web !== false;
       if (!r.messages.length) renderEmpty();
     }
     const log = $("#log");
@@ -1259,6 +1280,9 @@ $("#again").onclick = async () => {
   try { await api(`/api/rooms/${current}/again`, {}); busy = true; poll(); } catch (e) { toast(e.message); }
 };
 $("#stop").onclick = async () => { if (current) { await api(`/api/rooms/${current}/stop`, {}); poll(); } };
+$("#web").onchange = async () => {
+  if (current) await api(`/api/rooms/${current}/settings`, {web: $("#web").checked}).catch(e => toast(e.message));
+};
 $("#rounds").onchange = async () => {
   if (current) await api(`/api/rooms/${current}/settings`, {rounds: +$("#rounds").value}).catch(e => toast(e.message));
 };
@@ -1292,7 +1316,8 @@ $("#new").onclick = () => { $("#dlgform").reset(); $("#dlg").showModal(); $("#dn
 $("#dlg").addEventListener("close", async () => {
   if ($("#dlg").returnValue !== "ok") return;
   try {
-    const r = await api("/api/rooms", {name: $("#dname").value, cwd: $("#dcwd").value, rounds: +$("#drounds").value});
+    const r = await api("/api/rooms", {name: $("#dname").value, cwd: $("#dcwd").value, rounds: +$("#drounds").value,
+                                          web: $("#dweb").checked});
     await openRoom(r.id);
   } catch (e) { toast(e.message); }
 });

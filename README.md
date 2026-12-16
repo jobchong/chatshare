@@ -97,6 +97,8 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
   an agent to change them. The choices are remembered, and each reply is labelled
   with the model it came from. "Default" uses the tool's own setting (for example
   `model` in `~/.codex/config.toml`).
+- **Web access:** agents can search the web and open URLs. Each chat has a **Web**
+  switch (in the header and the New chat dialog), on by default.
 - **Project folder (optional):** give a chat a folder and Claude and Codex can
   read its files to answer questions about it.
 - Chats are saved to `~/.chatshare/rooms/` and show up in chatshare as the
@@ -104,11 +106,11 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
 
 ### How each agent runs
 
-| Agent  | How | Read-only because |
-|--------|-----|-------------------|
-| Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. |
-| Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. |
-| Gemini | Antigravity CLI `agy -p`, or the Gemini API with `CHATROOM_GEMINI_VIA=api`. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
+| Agent  | How | Read-only because | Web (when on) |
+|--------|-----|-------------------|---------------|
+| Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. | WebFetch and WebSearch |
+| Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. | `--search` (live web search) |
+| Gemini | Antigravity CLI `agy -p`, or the Gemini API with `CHATROOM_GEMINI_VIA=api`. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. | agy's web search (no page fetching) |
 
 Calls use `--no-session-persistence` (Claude) and `--ephemeral` (Codex), so the
 chat room's calls don't fill up your real chat history. Each call gets the whole
@@ -129,8 +131,10 @@ each tool is signed in with. (Headless `claude -p` otherwise bills
 **Limits.** "Read-only" means the agents can't change your files. They can still
 *read* anything the folder and their tools allow, and what one agent says is
 passed to the others, so a malicious instruction hidden in a project file could
-leak something from one provider's answer to another's. Point chats only at
-folders you'd be happy to paste into any of the three. By default the server
+leak something from one provider's answer to another's. With web access on, such
+an instruction could also make an agent send what it read to a website, so turn
+**Web** off for chats pointed at sensitive folders. Point chats only at folders
+you'd be happy to paste into any of the three. By default the server
 listens only on 127.0.0.1 and refuses requests from other sites.
 
 **Other devices on your network.** Start with `python3 chatroom.py --lan`. It prints
