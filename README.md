@@ -108,21 +108,23 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
 |--------|-----|-------------------|
 | Claude | `claude -p` (Claude Code) | Only Read, Grep and Glob tools are enabled, and shell and edit tools are also explicitly disallowed. Hooks and MCP servers are off. |
 | Codex  | `codex exec`, from PATH or the copy bundled in the ChatGPT app | `--sandbox read-only`, Codex's OS-level sandbox. |
-| Gemini | Antigravity CLI `agy -p` if installed; otherwise the Gemini API if `GEMINI_API_KEY` is set. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
+| Gemini | Antigravity CLI `agy -p`, or the Gemini API with `CHATROOM_GEMINI_VIA=api`. | agy runs in plan mode, and headless agy refuses tool calls that need approval. The API has no tools at all. |
 
 Calls use `--no-session-persistence` (Claude) and `--ephemeral` (Codex), so the
 chat room's calls don't fill up your real chat history. Each call gets the whole
 chat as context, so every message costs a call per agent against each tool's own
 plan or credits.
 
-**Gemini setup.** Use one of these:
-- **Antigravity CLI** (uses your Google sign-in and Antigravity plan): install it with
-  `curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once
-  to sign in and trust a folder. Used automatically when installed.
-- **Gemini API:** set `GEMINI_API_KEY` (from AI Studio). Billed per use.
-
-`CHATROOM_GEMINI_VIA=agy` or `=api` forces one. The old Gemini CLI isn't supported:
+**Gemini setup.** Install the Antigravity CLI (uses your Google sign-in and Antigravity plan):
+`curl -fsSL https://antigravity.google/cli/install.sh | bash`, then run `agy` once to sign in.
+To use a Gemini API key instead (billed per use), start chatroom with
+`CHATROOM_GEMINI_VIA=api` and `GEMINI_API_KEY` set. The old Gemini CLI isn't supported:
 Google no longer lets personal accounts use it.
+
+**Subscriptions, not API keys.** Agents run without `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `GEMINI_API_KEY` and similar variables, so they use the account
+each tool is signed in with. (Headless `claude -p` otherwise bills
+`ANTHROPIC_API_KEY` whenever it's set.)
 
 **Limits.** "Read-only" means the agents can't change your files. They can still
 *read* anything the folder and their tools allow, and what one agent says is

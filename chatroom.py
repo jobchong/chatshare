@@ -201,7 +201,7 @@ class GeminiAgent(Agent):
     """Gemini through the Antigravity CLI (`agy`, your Google sign-in) or the Gemini API key.
 
     Google no longer lets personal accounts use the Gemini CLI, so it isn't supported here.
-    CHATROOM_GEMINI_VIA picks one: "agy", "api", or unset for agy when installed, else the API.
+    It uses agy unless CHATROOM_GEMINI_VIA=api, so the API key (billed per use) is only used on request.
     """
     key, name, color = "gemini", "Gemini", "#4f7cf7"
     API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -220,14 +220,16 @@ class GeminiAgent(Agent):
         via = os.environ.get("CHATROOM_GEMINI_VIA", "").lower()
         key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
         self.api_key, self.problem = "", ""
-        self.path = None if via == "api" else _which_working(["agy", str(HOME / ".local/bin/agy")])
-        if self.path:
+        if via == "api":
+            if key:
+                self.api_key, self.path = key, "api"
+            else:
+                self.problem = "CHATROOM_GEMINI_VIA=api, but GEMINI_API_KEY isn't set."
             return
-        if via != "agy" and key:
-            self.api_key, self.path = key, "api"
-            return
-        self.problem = ("Needs setup: install the Antigravity CLI (agy) and sign in, "
-                        "or set GEMINI_API_KEY (see README).")
+        self.path = _which_working(["agy", str(HOME / ".local/bin/agy")])
+        if not self.path:
+            self.problem = ("Needs setup: install the Antigravity CLI (agy) and sign in, or start chatroom "
+                            "with CHATROOM_GEMINI_VIA=api to use GEMINI_API_KEY (see README).")
 
     def call(self, prompt: str) -> str | None:
         """Answer through the API, or return None to run agy instead."""
@@ -479,7 +481,7 @@ class Room:
         with tempfile.TemporaryDirectory(prefix="chatroom-") as tmp:
             out_file = Path(tmp) / "reply.txt"
             proc = subprocess.Popen(agent.command(prompt, self.workdir(), out_file), cwd=self.workdir(),
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    env=agent_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
             with self.lock:
                 self.procs.append(proc)
@@ -597,6 +599,16 @@ class Room:
 class RoomBusy(Exception):
     def __init__(self, msg="The agents are still replying. Wait, or press Stop."):
         super().__init__(msg)
+
+
+# Headless `claude -p` bills ANTHROPIC_API_KEY instead of your subscription whenever it's set, and
+# other CLIs can do the same. Agents run without these so they use the account they're signed in with.
+API_KEY_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+                "GEMINI_API_KEY", "GOOGLE_API_KEY")
+
+
+def agent_env() -> dict:
+    return {k: v for k, v in os.environ.items() if k not in API_KEY_VARS}
 
 
 def _kill(proc: subprocess.Popen):
