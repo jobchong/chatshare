@@ -591,6 +591,19 @@ def select_turns(turns: list[Turn], spec: str | None) -> list[Turn]:
     return [turns[n - 1]]
 
 
+def device_id() -> str:
+    """A stable, anonymous id for this computer, so packets from different machines can be told apart."""
+    import hashlib
+    return "device-" + hashlib.sha256(socket.gethostname().split(".")[0].encode()).hexdigest()[:8]
+
+
+def home_relative(path: str) -> str:
+    home = str(Path.home())
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
 def make_packet(session: Session, mode: str = "anon", turn: str | None = None,
                 max_chars: int = DEFAULT_MAX_CHARS) -> tuple[Packet, int]:
     if mode not in MODES:
@@ -606,15 +619,18 @@ def make_packet(session: Session, mode: str = "anon", turn: str | None = None,
         dropped += 1
     now = dt.datetime.now().astimezone()
     pid = f"{now:%Y%m%d-%H%M%S}-{session.source}-{_secrets.token_hex(2)}"
+    # The header is redacted like the body: the title is usually the first message, even when
+    # that turn wasn't shared. The computer's name becomes a stable id, and the home folder ~.
+    title = session.title.splitlines()[0][:120] if session.title else ""
     meta = {
         "id": pid,
         "created": now.isoformat(timespec="seconds"),
-        "device": socket.gethostname().split(".")[0],
+        "device": device_id(),
         "source": session.source,
         "session": session.ref,
-        "title": session.title.splitlines()[0][:120] if session.title else "",
+        "title": redact(title, seen),
         "model": session.model,
-        "cwd": session.cwd,
+        "cwd": redact(home_relative(session.cwd), seen),
         "mode": mode,
         "turns": len(turns),
         "turns_dropped": dropped,
