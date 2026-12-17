@@ -34,7 +34,7 @@ HOME = Path.home()
 CHATSHARE_HOME = Path(os.environ.get("CHATSHARE_HOME", HOME / ".chatshare")).expanduser()
 ROOMS_DIR = CHATSHARE_HOME / "rooms"
 WORK_DIR = ROOMS_DIR / "workdir"      # default, empty folder agents run in
-AGENT_TIMEOUT = 300                   # seconds per reply
+AGENT_TIMEOUT = 900                   # seconds per reply; web research can take a while
 MAX_TRANSCRIPT_CHARS = 60_000         # older messages are dropped from the prompt first
 
 
