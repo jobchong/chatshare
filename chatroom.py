@@ -956,6 +956,12 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- KaTeX draws the agents' TeX math; pinned by hash. Without it, math shows as its TeX source. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css"
+      integrity="sha384-WwGtaC6ywCHxA5cstpj/3+xIZvTez8dq2IcBQaXRkenHZ7FVVq1ZROtURwfbtTlG" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js"
+        integrity="sha384-a1WQdjRj162i159OYq041X6I4K8NenkrI09LlPmiHg0YOb7CR+wJOraXwK9abpnE" crossorigin="anonymous"
+        onload="mathReady()"></script>
 <title>chatroom</title>
 <style>
   /* Follows the Claude desktop app: warm neutrals, a clay accent, one centred column, one font. */
@@ -1040,6 +1046,10 @@ PAGE = r"""<!DOCTYPE html>
   .msg .body blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--fg2); }
   .msg .body h1, .msg .body h2, .msg .body h3, .msg .body h4 { font: 600 17px/1.35 var(--sans); margin: 14px 0 6px; }
   .msg .body ul, .msg .body ol { margin: 0 0 10px; padding-left: 24px; }
+  .msg .body li > ul, .msg .body li > ol { margin: 2px 0 0; }
+  .msg .body hr { border: 0; border-top: 1px solid var(--line); margin: 14px 0; }
+  .msg .body .math { overflow-x: auto; margin: 0 0 10px; }
+  .msg .body .katex { font-size: 1.05em; }
   .msg .body li { margin: 3px 0; }
   .msg .body a { color: var(--accent); }
   .msg .body .ref { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
@@ -1166,9 +1176,21 @@ function toast(msg) {
 const esc = s => s.replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 // Small Markdown renderer: escapes everything first, then adds a safe subset of formatting.
+function tex(src, display) {
+  if (!window.katex) return esc(display ? "$$" + src + "$$" : "$" + src + "$");
+  return katex.renderToString(src, {displayMode: display, throwOnError: false});
+}
+function mathReady() {   // KaTeX arrived after messages were drawn: draw the room again
+  if (current) { lastId = 0; $("#log").innerHTML = ""; poll(true); }
+}
 function inline(s) {
-  const codes = [];
+  const codes = [], maths = [];
   s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+  // Math becomes placeholders too. A $…$ span opens before a non-space and closes after one, not followed
+  // by a digit, so prices like "$25k = $1.5M" stay text.
+  const keep = display => (_, m) => { maths.push(tex(m, display)); return "\u0002" + (maths.length - 1) + "\u0002"; };
+  s = s.replace(/\$\$(.+?)\$\$/g, keep(true)).replace(/\\\[(.+?)\\\]/g, keep(true))
+       .replace(/\\\((.+?)\\\)/g, keep(false)).replace(/\$(?=\S)([^$\n]*?[^\s$\\])\$(?!\d)/g, keep(false));
   // Links become placeholders first, so emphasis rules can't touch their addresses. Web links stay
   // links; others (agents cite local files as file:// links) show just their text, with the target on hover.
   const links = [];
@@ -1182,12 +1204,28 @@ function inline(s) {
     .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^\w*])\*([^*\n]+)\*(?=[^\w*]|$)/g, "$1<em>$2</em>")
     .replace(/(^|[^\w])_([^_\n]+)_(?=[^\w]|$)/g, "$1<em>$2</em>")
-    .replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i]);
+    .replace(/\u0001(\d+)\u0001/g, (_, i) => links[+i])
+    .replace(/\u0002(\d+)\u0002/g, (_, i) => maths[+i]);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + esc(codes[+i]) + "</code>");
 }
 function md(src) {
   const out = [], lines = src.replace(/\r\n/g, "\n").split("\n");
+  const LI = /^(\s*)([-*+]|\d+[.)])\s+(.*)/;
   let i = 0;
+  // A list starting at lines[i]; items indented deeper than the first become a list nested in the item above.
+  function list() {
+    const first = lines[i].match(LI), base = first[1].length, tag = /\d/.test(first[2]) ? "ol" : "ul";
+    let h = "<" + tag + ">";
+    while (i < lines.length) {
+      const m = lines[i].match(LI);
+      if (!m || m[1].length < base) break;
+      if (m[1].length > base) { h = h.replace(/<\/li>$/, "") + list() + "</li>"; continue; }
+      let item = m[3]; i++;
+      while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !LI.test(lines[i])) item += " " + lines[i++].trim();
+      h += "<li>" + inline(item) + "</li>";
+    }
+    return h + "</" + tag + ">";
+  }
   while (i < lines.length) {
     let line = lines[i];
     const fence = line.match(/^\s*```(\w*)/);
@@ -1206,16 +1244,20 @@ function md(src) {
     }
     const hd = line.match(/^(#{1,6})\s+(.*)/);
     if (hd) { out.push("<h4>" + inline(hd[2]) + "</h4>"); i++; continue; }
-    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
-      const ordered = /^\s*\d/.test(line), tag = ordered ? "ol" : "ul", items = [];
-      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
-        let item = lines[i++].replace(/^\s*([-*+]|\d+[.)])\s+/, "");
-        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]))
-          item += " " + lines[i++].trim();
-        items.push("<li>" + inline(item) + "</li>");
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push("<hr>"); i++; continue; }
+    const block = line.match(/^\s*(\$\$|\\\[)(.*)$/);
+    if (block) {   // display math on lines of its own, closed by $$ or \]
+      const close = block[1] === "$$" ? "$$" : "\\]", buf = [], start = i;
+      let rest = block[2];
+      while (!rest.includes(close) && i + 1 < lines.length) { buf.push(rest); rest = lines[++i]; }
+      const at = rest.indexOf(close);
+      if (at >= 0 && !rest.slice(at + 2).trim()) {
+        buf.push(rest.slice(0, at)); i++;
+        out.push('<div class="math">' + tex(buf.join("\n"), true) + "</div>"); continue;
       }
-      out.push("<" + tag + ">" + items.join("") + "</" + tag + ">"); continue;
+      i = start;   // not a math block after all: treat it as text
     }
+    if (LI.test(line)) { out.push(list()); continue; }
     if (/^\s*>/.test(line)) {
       const buf = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
@@ -1223,7 +1265,7 @@ function md(src) {
     }
     if (!line.trim()) { i++; continue; }
     const buf = [];
-    while (i < lines.length && lines[i].trim() && !/^\s*(```|[-*+]\s|\d+[.)]\s|>|#{1,6}\s|\|)/.test(lines[i]))
+    while (i < lines.length && lines[i].trim() && !/^\s*(```|[-*+]\s|\d+[.)]\s|>|#{1,6}\s|\||\$\$|\\\[)/.test(lines[i]))
       buf.push(inline(lines[i++]));
     if (!buf.length) buf.push(inline(lines[i++]));
     out.push("<p>" + buf.join("<br>") + "</p>");
