@@ -104,6 +104,13 @@ python3 chatroom.py            # opens http://127.0.0.1:8765
   switch (in the header and the New chat dialog), on by default.
 - **Project folder (optional):** give a chat a folder and Claude and Codex can
   read its files to answer questions about it.
+- **Share an earlier chat by mentioning it:** "what do you all think of my last Codex
+  chat about caching?" A quick lookup (Claude Haiku, which can only list and search
+  your saved chats) finds it, and chatroom posts it once, with secrets redacted, so
+  every agent works from the same text. Open the "Shared chat" card to check it's the
+  right one. An exact ref such as `codex:01a25031` skips the lookup. If the chat can't
+  be found, the agents aren't asked. This needs `chatshare.py` next to `chatroom.py`,
+  or `chatshare` on your `PATH`.
 - Chats are saved to `~/.chatshare/rooms/` and show up in chatshare as the
   `chatroom` source, so they can be shared like any other chat.
 
@@ -140,11 +147,14 @@ an instruction could also make an agent send what it read to a website, so turn
 you'd be happy to paste into any of the three. By default the server
 listens only on 127.0.0.1 and refuses requests from other sites.
 
+A shared chat goes to every agent that replies, so to all three providers unless you
+@mention one. Redaction doesn't catch every secret (see [Notes](#notes)).
+
 **Other devices on your network.** Start with `python3 chatroom.py --lan`. It prints
 a link with an access token: open it once on each phone or laptop, and a cookie
 remembers it for a year. Without the token other devices get nothing. Anyone with
-the link can use your agents, so use this only on a network you trust (the
-connection is plain HTTP). The token is kept in `~/.chatshare/rooms/.lan-token`;
+the link can use your agents and share your saved chats into a room, so use this
+only on a network you trust (the connection is plain HTTP). The token is kept in `~/.chatshare/rooms/.lan-token`;
 delete that file and restart to change it. macOS may ask whether Python may accept
 incoming connections the first time.
 

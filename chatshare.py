@@ -369,6 +369,9 @@ class ChatroomReader:
         turn = None
         seen = set()
         for m in data.get("messages", []):
+            if m.get("kind") == "import" and turn:   # a chat shared into the room: point to it, don't copy it
+                turn.user += f"\n\n[Shared chat: {m.get('title', '')} ({m.get('ref', '')})]"
+                continue
             if m.get("kind") != "message":
                 continue
             if m["author"] == "you":
